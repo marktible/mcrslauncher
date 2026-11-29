@@ -1210,6 +1210,7 @@ impl Launcher {
                 .clone()
                 .filter(|_| self.catalog_channel == self.settings.channel);
             let installed = self.snapshot.selected_version.is_some();
+            let stale_catalog = self.update_unavailable.is_some() || self.settings.offline_mode;
             let (status, color) = if self.settings.offline_mode {
                 ("Offline mode", MUTED)
             } else if self.update_unavailable.is_some() {
@@ -1235,7 +1236,11 @@ impl Launcher {
             );
             update_detail(
                 ui,
-                "Latest build",
+                if stale_catalog {
+                    "Last known build"
+                } else {
+                    "Latest build"
+                },
                 catalog
                     .as_ref()
                     .map(|c| c.game.name.as_str())
@@ -1249,7 +1254,15 @@ impl Launcher {
                 update_detail(ui, "Source", &source_repo);
             }
             if let Some(catalog) = &catalog {
-                update_detail(ui, "Latest engine", &catalog.engine.tag_name);
+                update_detail(
+                    ui,
+                    if stale_catalog {
+                        "Last known engine"
+                    } else {
+                        "Latest engine"
+                    },
+                    &catalog.engine.tag_name,
+                );
                 update_detail(
                     ui,
                     "Published",
@@ -1264,7 +1277,7 @@ impl Launcher {
             ui.add_space(12.);
             let enabled = !self.busy && !self.settings.offline_mode;
             ui.horizontal_wrapped(|ui| {
-                if catalog.is_some() {
+                if catalog.is_some() && !stale_catalog {
                     let label = if !installed {
                         "Install Horizon"
                     } else if self.has_update() {

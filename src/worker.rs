@@ -179,14 +179,12 @@ fn update_unavailable_summary(error: &anyhow::Error, for_play: bool) -> String {
         .and_then(reqwest::Error::status)
         .map(|s| s.as_u16());
     match (status, for_play) {
-        (Some(404 | 410), true) => {
-            "Horizon's GitHub releases were not found. Play is using your prepared installed build."
-                .into()
-        }
-        (Some(404 | 410), false) => {
-            "Horizon's GitHub repository or releases were not found. Check Settings -> Game updates or try again later."
-                .into()
-        }
+        (Some(code @ (404 | 410)), true) => format!(
+            "Horizon's release source is unavailable (HTTP {code}). Play is using your prepared installed build."
+        ),
+        (Some(code @ (404 | 410)), false) => format!(
+            "Horizon's release source is unavailable (HTTP {code}). Prepared installed builds can still be played. Try Check now later, or verify the release source in Settings -> Game updates."
+        ),
         (Some(403 | 429), true) => {
             "GitHub API rate limit reached. Play is using your prepared installed build.".into()
         }
@@ -298,10 +296,10 @@ fn execute_with_catalog(
             }
             Err(error) => {
                 crate::network::check_cancel(&engine.cancel)?;
-                report(Output::Log(format!("Update check unavailable: {error:#}")));
-                send(Event::UpdateUnavailable(update_unavailable_summary(
-                    &error, false,
-                )));
+                let summary = update_unavailable_summary(&error, false);
+                report(Output::Log(format!("Update check unavailable: {summary}")));
+                report(Output::Log(format!("Update check details: {error:#}")));
+                send(Event::UpdateUnavailable(summary));
                 return Ok("Update check unavailable · installed builds are kept".into());
             }
         },
@@ -1062,7 +1060,7 @@ esac
     }
 
     #[test]
-    fn not_found_update_check_reports_missing_repository_summary() {
+    fn not_found_update_check_reports_unavailable_release_source() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -1087,7 +1085,19 @@ esac
                 .unwrap_err();
         server.join().unwrap();
         let summary = update_unavailable_summary(&error, false);
-        assert!(summary.contains("not found"), "{summary}");
-        assert!(!summary.contains("when GitHub is reachable"), "{summary}");
+        assert!(
+            summary.contains("release source is unavailable (HTTP 404)"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("Prepared installed builds can still be played"),
+            "{summary}"
+        );
+        assert!(summary.contains("Settings -> Game updates"), "{summary}");
+        let play_summary = update_unavailable_summary(&error, true);
+        assert!(
+            play_summary.contains("Play is using your prepared installed build"),
+            "{play_summary}"
+        );
     }
 }
