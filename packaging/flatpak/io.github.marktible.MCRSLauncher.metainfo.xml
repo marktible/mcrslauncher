@@ -25,6 +25,7 @@
   <url type="bugtracker">https://github.com/marktible/mcrslauncher/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.14" date="2026-11-29"><description><p>Improve Horizon upstream outage handling and cached release status.</p></description></release>
     <release version="0.2.13" date="2026-11-29">
       <description>
         <p>Report missing GitHub repositories (HTTP 404/410) and rate limits accurately instead of attributing them to connection failures.</p>
