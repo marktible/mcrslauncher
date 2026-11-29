@@ -103,8 +103,10 @@ impl Engine {
     }
 
     pub fn catalog_reported(&self, settings: &Settings, report: Reporter<'_>) -> Result<Catalog> {
-        github::fetch_catalog_cancellable(
+        let repository = settings.resolved_horizon_repository()?;
+        github::fetch_catalog_for_repo(
             &self.client,
+            &repository,
             settings.channel,
             &self.cancel,
             |attempt, delay| {
@@ -125,9 +127,12 @@ impl Engine {
         {
             return Ok(());
         }
-        report(Output::Stage(
-            "Downloading the official Horizon engine".into(),
-        ));
+        let stage = if catalog.repository == github::DEFAULT_REPOSITORY {
+            "Downloading the official Horizon engine".into()
+        } else {
+            format!("Downloading the Horizon engine from {}", catalog.repository)
+        };
+        report(Output::Stage(stage));
         let meter = Mutex::new(TransferMeter::default());
         let started = Instant::now();
         let bytes = network::retry(
@@ -140,9 +145,10 @@ impl Engine {
                 )));
             },
             || {
-                github::download_verified(
+                github::download_verified_from_repo(
                     &self.client,
                     &catalog.engine_asset,
+                    &catalog.repository,
                     &self.cancel,
                     |bytes, total| {
                         self.check_cancel()?;

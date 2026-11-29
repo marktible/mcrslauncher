@@ -76,6 +76,7 @@ pub struct Settings {
     pub offline_accounts: Vec<String>,
     pub selected_offline_account: Option<String>,
     pub channel: Channel,
+    pub horizon_repository: String,
     pub auto_check: bool,
     pub auto_update_launcher: bool,
     pub update_check_interval: UpdateCheckInterval,
@@ -91,6 +92,7 @@ impl Default for Settings {
             offline_accounts: Vec::new(),
             selected_offline_account: None,
             channel: Channel::Nightly,
+            horizon_repository: String::new(),
             auto_check: true,
             auto_update_launcher: false,
             update_check_interval: UpdateCheckInterval::default(),
@@ -158,6 +160,10 @@ impl Settings {
         } else {
             None
         }
+    }
+
+    pub fn resolved_horizon_repository(&self) -> Result<String> {
+        crate::github::parse_horizon_repository(&self.horizon_repository)
     }
 }
 

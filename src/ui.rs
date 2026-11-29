@@ -92,6 +92,7 @@ pub struct Launcher {
     notice: String,
     login: Option<(String, String)>,
     mod_url: String,
+    horizon_repo_input: String,
     trust_mod: bool,
     confirm: Option<Confirm>,
     logs: VecDeque<String>,
@@ -125,6 +126,7 @@ impl Launcher {
             ),
         };
         let pending_check = settings.auto_check && !settings.offline_mode;
+        let horizon_repo_input = settings.horizon_repository.clone();
         let mut app = Self {
             worker: Worker::new(paths.clone(), cc.egui_ctx.clone(), &lifetime),
             profiles: ProfileWorker::new(paths.clone(), cc.egui_ctx.clone()),
@@ -154,6 +156,7 @@ impl Launcher {
             notice: String::new(),
             login: None,
             mod_url: String::new(),
+            horizon_repo_input,
             trust_mod: false,
             confirm: None,
             logs: VecDeque::with_capacity(500),
@@ -171,6 +174,12 @@ impl Launcher {
         app.start(Action::Refresh);
         app.error = error;
         app
+    }
+
+    fn resolved_horizon_repository(&self) -> String {
+        self.settings
+            .resolved_horizon_repository()
+            .unwrap_or_else(|_| github::DEFAULT_REPOSITORY.into())
     }
 
     fn start(&mut self, action: Action) {
@@ -474,7 +483,7 @@ impl Launcher {
                             .link(RichText::new("Horizon on GitHub ↗").size(12.).color(MUTED))
                             .clicked()
                         {
-                            self.open(github::REPOSITORY);
+                            self.open(github::repository_url(&self.resolved_horizon_repository()));
                         }
                         if !short {
                             ui.add_space(18.);
@@ -1150,7 +1159,7 @@ impl Launcher {
                         if let Some(catalog) = &self.catalog {
                             let url = format!(
                                 "{}/releases/tag/{}",
-                                github::REPOSITORY,
+                                github::repository_url(&catalog.repository),
                                 catalog.game.tag_name
                             );
                             if ui.link("Read on GitHub ↗").clicked() {
@@ -1232,6 +1241,13 @@ impl Launcher {
                     .map(|c| c.game.name.as_str())
                     .unwrap_or("Not checked"),
             );
+            let source_repo = catalog
+                .as_ref()
+                .map(|c| c.repository.clone())
+                .unwrap_or_else(|| self.resolved_horizon_repository());
+            if source_repo != github::DEFAULT_REPOSITORY {
+                update_detail(ui, "Source", &source_repo);
+            }
             if let Some(catalog) = &catalog {
                 update_detail(ui, "Latest engine", &catalog.engine.tag_name);
                 update_detail(
@@ -1435,6 +1451,7 @@ impl Launcher {
             self.settings.auto_check,
             self.settings.update_check_interval,
         );
+        let previous_repo = self.settings.horizon_repository.clone();
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("General").size(17.).strong());
@@ -1493,6 +1510,63 @@ impl Launcher {
                 });
                 ui.checkbox(&mut self.settings.update_before_play, "Check for updates and install before playing");
                 ui.label(RichText::new("Choose Never for manual updates. Check for new builds on the Updates page.").size(12.).color(MUTED));
+                ui.add_space(10.);
+                ui.label("Horizon release repository");
+                let parsed_repo = github::parse_horizon_repository(&self.horizon_repo_input);
+                let normalized_repo = parsed_repo.as_ref().ok().map(|repo| {
+                    if repo == github::DEFAULT_REPOSITORY {
+                        String::new()
+                    } else {
+                        repo.clone()
+                    }
+                });
+                let repo_changed = normalized_repo
+                    .as_ref()
+                    .is_some_and(|next| next != &self.settings.horizon_repository);
+                let mut apply_repo = false;
+                ui.horizontal_wrapped(|ui| {
+                    let response = ui.add_enabled(
+                        !self.busy,
+                        egui::TextEdit::singleline(&mut self.horizon_repo_input)
+                            .hint_text(github::DEFAULT_REPOSITORY)
+                            .desired_width(300.)
+                            .margin(egui::vec2(10., 8.)),
+                    );
+                    if response.lost_focus() && repo_changed {
+                        apply_repo = true;
+                    }
+                    if ui
+                        .add_enabled(!self.busy && repo_changed, egui::Button::new("Apply"))
+                        .clicked()
+                    {
+                        apply_repo = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.busy
+                                && (!self.settings.horizon_repository.is_empty()
+                                    || !self.horizon_repo_input.trim().is_empty()),
+                            egui::Button::new("Reset"),
+                        )
+                        .clicked()
+                    {
+                        self.horizon_repo_input.clear();
+                        self.settings.horizon_repository.clear();
+                    }
+                });
+                if apply_repo && let Some(next) = normalized_repo {
+                    self.horizon_repo_input = next.clone();
+                    self.settings.horizon_repository = next;
+                }
+                if let Err(error) = &parsed_repo {
+                    ui.label(RichText::new(error.to_string()).size(11.).color(ACCENT));
+                } else {
+                    ui.label(
+                        RichText::new("Leave blank for horizon-rust/horizon, or enter owner/repo or a GitHub URL.")
+                            .size(12.)
+                            .color(MUTED),
+                    );
+                }
             });
             if self.settings.offline_mode {
                 ui.label(RichText::new("Turn off Offline mode to change update preferences.").size(12.).color(MUTED));
@@ -1515,7 +1589,14 @@ impl Launcher {
             ui.label(RichText::new("Performance is recommended for everyday play. Rebuild mods after changing this setting.").size(12.).color(MUTED));
         });
         if before != serde_json::to_string(&self.settings).unwrap_or_default() {
-            self.pending_check = false;
+            if previous_repo != self.settings.horizon_repository {
+                self.catalog = None;
+                self.checked_at = None;
+                self.update_unavailable = None;
+                self.pending_check = self.settings.auto_check && !self.settings.offline_mode;
+            } else {
+                self.pending_check = false;
+            }
             if previous_update_checks
                 != (
                     self.settings.auto_check,

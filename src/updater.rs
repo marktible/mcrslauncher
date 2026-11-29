@@ -94,14 +94,8 @@ pub fn check(
             )));
         },
         || {
-            let release = client
-                .get(format!(
-                    "https://api.github.com/repos/{REPOSITORY}/releases/latest"
-                ))
-                .timeout(Duration::from_secs(12))
-                .send()?
-                .error_for_status()?
-                .json()?;
+            let url = format!("https://api.github.com/repos/{REPOSITORY}/releases/latest");
+            let release = github::send_github_get(client, &url, REPOSITORY)?.json()?;
             select_release(release, std::env::consts::OS, std::env::consts::ARCH)
         },
     )

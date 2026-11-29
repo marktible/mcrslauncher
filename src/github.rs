@@ -10,8 +10,8 @@ use std::{
     time::Duration,
 };
 
+pub const DEFAULT_REPOSITORY: &str = "horizon-rust/horizon";
 pub const REPOSITORY: &str = "https://github.com/horizon-rust/horizon";
-const API: &str = "https://api.github.com/repos/horizon-rust/horizon";
 const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -40,6 +40,7 @@ pub struct Release {
 
 #[derive(Clone, Debug)]
 pub struct Catalog {
+    pub repository: String,
     pub engine: Release,
     pub engine_asset: Asset,
     pub game: Release,
@@ -129,6 +130,7 @@ pub fn select_catalog(
         .max_by_key(|r| &r.published_at)
         .with_context(|| format!("No {} game release for this platform", channel.label()))?;
     Ok(Catalog {
+        repository: DEFAULT_REPOSITORY.into(),
         engine: engine.clone(),
         engine_asset: engine
             .assets
@@ -146,6 +148,99 @@ pub fn select_catalog(
     })
 }
 
+fn valid_repo_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.starts_with('.')
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// Normalize an optional Horizon release source (`""`, `owner/repo`, or `https://github.com/owner/repo`).
+pub fn parse_horizon_repository(text: &str) -> Result<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_REPOSITORY.into());
+    }
+    let (owner, repo) = if trimmed.contains("://") {
+        let url = url::Url::parse(trimmed)
+            .context("Enter owner/repo or an https://github.com/owner/repo URL")?;
+        ensure!(
+            url.scheme() == "https"
+                && url.host_str() == Some("github.com")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && !url.path().contains('%'),
+            "Use an HTTPS github.com repository URL without credentials or query parameters"
+        );
+        let parts: Vec<_> = url.path().trim_matches('/').split('/').collect();
+        ensure!(
+            parts.len() == 2,
+            "Enter an https://github.com/owner/repo repository URL"
+        );
+        (
+            parts[0].to_string(),
+            parts[1]
+                .strip_suffix(".git")
+                .unwrap_or(parts[1])
+                .to_string(),
+        )
+    } else {
+        ensure!(
+            !trimmed.contains(['?', '#', '%']) && !trimmed.chars().any(char::is_whitespace),
+            "Enter owner/repo or an https://github.com/owner/repo URL"
+        );
+        let parts: Vec<_> = trimmed.trim_matches('/').split('/').collect();
+        ensure!(
+            parts.len() == 2,
+            "Enter owner/repo or an https://github.com/owner/repo URL"
+        );
+        (
+            parts[0].to_string(),
+            parts[1]
+                .strip_suffix(".git")
+                .unwrap_or(parts[1])
+                .to_string(),
+        )
+    };
+    ensure!(
+        valid_repo_segment(&owner) && valid_repo_segment(&repo),
+        "Invalid GitHub owner or repository"
+    );
+    Ok(format!("{owner}/{repo}"))
+}
+
+pub fn repository_url(repository: &str) -> String {
+    format!("https://github.com/{repository}")
+}
+
+pub(crate) fn send_github_get(
+    client: &Client,
+    url: &str,
+    repository: &str,
+) -> Result<reqwest::blocking::Response> {
+    client
+        .get(url)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .and_then(|response| response.error_for_status())
+        .map_err(|error| {
+            let context = match error.status().map(|status| status.as_u16()) {
+                Some(code @ (404 | 410)) => format!(
+                    "GitHub repository {repository} or its releases were not found (HTTP {code})"
+                ),
+                Some(code @ (403 | 429)) => format!(
+                    "GitHub API rate limit or access restriction for {repository} (HTTP {code})"
+                ),
+                _ => "GitHub update check failed; check your connection or GitHub status".into(),
+            };
+            anyhow::Error::new(error).context(context)
+        })
+}
+
 pub fn fetch_catalog(client: &Client, channel: Channel) -> Result<Catalog> {
     fetch_catalog_cancellable(client, channel, &AtomicBool::new(false), |_, _| {})
 }
@@ -156,10 +251,23 @@ pub fn fetch_catalog_cancellable(
     cancel: &AtomicBool,
     retrying: impl Fn(usize, Duration),
 ) -> Result<Catalog> {
+    fetch_catalog_for_repo(client, DEFAULT_REPOSITORY, channel, cancel, retrying)
+}
+
+pub fn fetch_catalog_for_repo(
+    client: &Client,
+    repository: &str,
+    channel: Channel,
+    cancel: &AtomicBool,
+    retrying: impl Fn(usize, Duration),
+) -> Result<Catalog> {
+    let repository = parse_horizon_repository(repository)?;
+    let api = format!("https://api.github.com/repos/{repository}");
     fetch_catalog_at(
         client,
         channel,
-        API,
+        &repository,
+        &api,
         cancel,
         &[Duration::from_secs(1), Duration::from_secs(2)],
         retrying,
@@ -169,70 +277,65 @@ pub fn fetch_catalog_cancellable(
 fn fetch_catalog_at(
     client: &Client,
     channel: Channel,
+    repository: &str,
     api: &str,
     cancel: &AtomicBool,
     delays: &[Duration],
     retrying: impl Fn(usize, Duration),
 ) -> Result<Catalog> {
     network::retry(cancel, delays, retrying, || {
-        fetch_catalog_once(client, channel, api, cancel)
+        fetch_catalog_once(client, channel, repository, api, cancel)
     })
 }
 
 fn fetch_catalog_once(
     client: &Client,
     channel: Channel,
+    repository: &str,
     api: &str,
     cancel: &AtomicBool,
 ) -> Result<Catalog> {
     let mut releases = Vec::new();
     // The rolling Nightly can fall behind many launcher releases in GitHub's release list.
     // Fetch its fixed tag separately; never mistake a launcher release for a game release.
-    let response = client
-        .get(format!("{api}/releases?per_page=100"))
-        .timeout(Duration::from_secs(12))
-        .send()?
-        .error_for_status()
-        .context("GitHub update check failed; check your connection or API rate limit")?;
+    let response = send_github_get(client, &format!("{api}/releases?per_page=100"), repository)?;
     releases.extend(response.json::<Vec<Release>>()?);
     network::check_cancel(cancel)?;
     if channel == Channel::Nightly && !releases.iter().any(|r| r.tag_name == "nightly") {
         releases.push(
-            client
-                .get(format!("{api}/releases/tags/nightly"))
-                .timeout(Duration::from_secs(12))
-                .send()?
-                .error_for_status()?
-                .json()?,
+            send_github_get(client, &format!("{api}/releases/tags/nightly"), repository)?.json()?,
         );
     }
     for page in 2..=4 {
         network::check_cancel(cancel)?;
-        if let Ok(catalog) = select_catalog(
+        if let Ok(mut catalog) = select_catalog(
             &releases,
             channel,
             std::env::consts::OS,
             std::env::consts::ARCH,
         ) {
+            catalog.repository = repository.to_string();
             return Ok(catalog);
         }
-        let older: Vec<Release> = client
-            .get(format!("{api}/releases?per_page=100&page={page}"))
-            .timeout(Duration::from_secs(12))
-            .send()?
-            .error_for_status()?
-            .json()?;
+        let older: Vec<Release> = send_github_get(
+            client,
+            &format!("{api}/releases?per_page=100&page={page}"),
+            repository,
+        )?
+        .json()?;
         if older.is_empty() {
             break;
         }
         releases.extend(older);
     }
-    select_catalog(
+    let mut catalog = select_catalog(
         &releases,
         channel,
         std::env::consts::OS,
         std::env::consts::ARCH,
-    )
+    )?;
+    catalog.repository = repository.to_string();
+    Ok(catalog)
 }
 
 pub fn digest_hex(bytes: &[u8]) -> String {
@@ -260,10 +363,10 @@ pub fn download_verified(
     cancel: &AtomicBool,
     progress: impl Fn(u64, u64) -> Result<()> + Sync,
 ) -> Result<Vec<u8>> {
-    download_verified_from_repo(client, asset, "horizon-rust/horizon", cancel, progress)
+    download_verified_from_repo(client, asset, DEFAULT_REPOSITORY, cancel, progress)
 }
 
-pub(crate) fn download_verified_from_repo(
+pub fn download_verified_from_repo(
     client: &Client,
     asset: &Asset,
     repository: &str,
@@ -606,11 +709,7 @@ pub fn validate_mod_url(text: &str) -> Result<String> {
     );
     let parts: Vec<_> = url.path().trim_matches('/').split('/').collect();
     ensure!(
-        parts.len() >= 2
-            && parts[0..2].iter().all(|p| !p.is_empty()
-                && !p.starts_with('.')
-                && p.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))),
+        parts.len() >= 2 && parts[0..2].iter().all(|p| valid_repo_segment(p)),
         "Invalid GitHub owner or repository"
     );
     ensure!(
@@ -723,6 +822,7 @@ mod tests {
         let catalog = fetch_catalog_at(
             &Client::builder().no_proxy().build().unwrap(),
             Channel::Nightly,
+            DEFAULT_REPOSITORY,
             &url,
             &AtomicBool::new(false),
             &[Duration::ZERO; 2],
@@ -736,11 +836,16 @@ mod tests {
 
     #[test]
     fn invalid_responses_and_rate_limits_are_not_retried() {
-        for reply in [(403, "{}".into()), (200, "invalid JSON".into())] {
+        for reply in [
+            (403, "{}".into()),
+            (404, "{}".into()),
+            (200, "invalid JSON".into()),
+        ] {
             let (url, server) = server(vec![reply]);
             let result = fetch_catalog_at(
                 &Client::builder().no_proxy().build().unwrap(),
                 Channel::Nightly,
+                DEFAULT_REPOSITORY,
                 &url,
                 &AtomicBool::new(false),
                 &[Duration::ZERO; 2],
@@ -758,6 +863,7 @@ mod tests {
         let result = fetch_catalog_at(
             &Client::builder().no_proxy().build().unwrap(),
             Channel::Nightly,
+            DEFAULT_REPOSITORY,
             &url,
             &cancel,
             &[Duration::from_secs(30)],
@@ -842,6 +948,32 @@ mod tests {
                 api_asset_url(&asset(invalid), "horizon-rust/horizon").is_err(),
                 "{invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn http_status_errors_report_accurate_causes() {
+        for (status, expected, unexpected) in [
+            (404, "not found (HTTP 404)", "rate limit"),
+            (410, "not found (HTTP 410)", "rate limit"),
+            (403, "rate limit", "not found"),
+            (429, "rate limit", "not found"),
+        ] {
+            let (url, server) = server(vec![(status, "{}".into())]);
+            let error = fetch_catalog_at(
+                &Client::builder().no_proxy().build().unwrap(),
+                Channel::Nightly,
+                "owner/repo",
+                &url,
+                &AtomicBool::new(false),
+                &[Duration::ZERO; 2],
+                |_, _| panic!("status {status} must not be retried"),
+            )
+            .unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains(expected), "{status}: {text}");
+            assert!(!text.contains(unexpected), "{status}: {text}");
+            server.join().unwrap();
         }
     }
 }

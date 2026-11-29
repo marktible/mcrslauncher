@@ -172,6 +172,36 @@ impl Drop for Worker {
     }
 }
 
+fn update_unavailable_summary(error: &anyhow::Error, for_play: bool) -> String {
+    let status = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<reqwest::Error>())
+        .and_then(reqwest::Error::status)
+        .map(|s| s.as_u16());
+    match (status, for_play) {
+        (Some(404 | 410), true) => {
+            "Horizon's GitHub releases were not found. Play is using your prepared installed build."
+                .into()
+        }
+        (Some(404 | 410), false) => {
+            "Horizon's GitHub repository or releases were not found. Check Settings -> Game updates or try again later."
+                .into()
+        }
+        (Some(403 | 429), true) => {
+            "GitHub API rate limit reached. Play is using your prepared installed build.".into()
+        }
+        (Some(403 | 429), false) => {
+            "GitHub API rate limit reached. Try Check now again later.".into()
+        }
+        (_, true) => {
+            "Could not check for updates. Play is using your prepared installed build.".into()
+        }
+        (_, false) => {
+            "Updates are unavailable. Try Check now again when GitHub is reachable.".into()
+        }
+    }
+}
+
 fn execute(
     engine: &Engine,
     action: &Action,
@@ -269,9 +299,9 @@ fn execute_with_catalog(
             Err(error) => {
                 crate::network::check_cancel(&engine.cancel)?;
                 report(Output::Log(format!("Update check unavailable: {error:#}")));
-                send(Event::UpdateUnavailable(
-                    "Updates are unavailable. Try Check now again when GitHub is reachable.".into(),
-                ));
+                send(Event::UpdateUnavailable(update_unavailable_summary(
+                    &error, false,
+                )));
                 return Ok("Update check unavailable · installed builds are kept".into());
             }
         },
@@ -319,10 +349,9 @@ fn execute_with_catalog(
                             report(Output::Log(format!(
                                 "Update check unavailable; using the prepared installed build: {error:#}"
                             )));
-                            send(Event::UpdateUnavailable(
-                                "Could not check for updates. Play is using your prepared installed build."
-                                    .into(),
-                            ));
+                            send(Event::UpdateUnavailable(update_unavailable_summary(
+                                &error, true,
+                            )));
                         } else {
                             return Err(error.context(
                                 "Could not check GitHub for updates. An installed, prepared build is needed to play while updates are unavailable.",
@@ -676,6 +705,7 @@ esac
         let mut game = release.clone();
         game.tag_name = "v1.0.0".into();
         let catalog = Catalog {
+            repository: crate::github::DEFAULT_REPOSITORY.into(),
             engine: release,
             engine_asset: asset.clone(),
             game,
@@ -829,6 +859,7 @@ esac
             assets: vec![asset.clone()],
         };
         Catalog {
+            repository: crate::github::DEFAULT_REPOSITORY.into(),
             engine: release.clone(),
             engine_asset: asset.clone(),
             game: release.clone(),
@@ -1028,5 +1059,35 @@ esac
             .is_err()
         );
         assert!(!engine.paths.engine_home().join("commands").exists());
+    }
+
+    #[test]
+    fn not_found_update_check_reports_missing_repository_summary() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0; 256];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .unwrap();
+        });
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let error =
+            github::send_github_get(&client, &format!("http://{addr}/releases"), "owner/repo")
+                .unwrap_err();
+        server.join().unwrap();
+        let summary = update_unavailable_summary(&error, false);
+        assert!(summary.contains("not found"), "{summary}");
+        assert!(!summary.contains("when GitHub is reachable"), "{summary}");
     }
 }

@@ -177,8 +177,55 @@ fn settings_are_atomic_and_corruption_is_reported() {
     fs::write(paths.config(), r#"{"update_before_play":false}"#).unwrap();
     assert!(!paths.load_settings().unwrap().offline_mode);
     assert!(!paths.load_settings().unwrap().update_before_play);
+    assert_eq!(
+        paths
+            .load_settings()
+            .unwrap()
+            .resolved_horizon_repository()
+            .unwrap(),
+        github::DEFAULT_REPOSITORY
+    );
     fs::write(paths.config(), "{broken").unwrap();
     assert!(paths.load_settings().is_err());
+}
+
+#[test]
+fn horizon_repository_override_accepts_owner_repo_and_https_urls() {
+    for (input, expected) in [
+        ("", "horizon-rust/horizon"),
+        ("  ", "horizon-rust/horizon"),
+        ("sunrise-org/sunrise", "sunrise-org/sunrise"),
+        ("sunrise-org/sunrise/", "sunrise-org/sunrise"),
+        (
+            "https://github.com/sunrise-org/sunrise",
+            "sunrise-org/sunrise",
+        ),
+        (
+            "https://github.com/sunrise-org/sunrise.git",
+            "sunrise-org/sunrise",
+        ),
+    ] {
+        assert_eq!(
+            github::parse_horizon_repository(input).unwrap(),
+            expected,
+            "{input}"
+        );
+    }
+    for invalid in [
+        "only-owner",
+        "owner/repo/extra",
+        "http://github.com/owner/repo",
+        "https://example.com/owner/repo",
+        "https://user:pass@github.com/owner/repo",
+        "https://github.com/owner/repo?x=1",
+        "https://github.com/.owner/repo",
+        "owner/repo with space",
+    ] {
+        assert!(
+            github::parse_horizon_repository(invalid).is_err(),
+            "{invalid}"
+        );
+    }
 }
 
 #[test]

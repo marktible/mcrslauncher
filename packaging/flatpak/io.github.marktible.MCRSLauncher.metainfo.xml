@@ -25,6 +25,12 @@
   <url type="bugtracker">https://github.com/marktible/mcrslauncher/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.13" date="2026-11-29">
+      <description>
+        <p>Report missing GitHub repositories (HTTP 404/410) and rate limits accurately instead of attributing them to connection failures.</p>
+        <p>Add an optional Horizon release repository override under Settings to use a mirror or fork when needed.</p>
+      </description>
+    </release>
     <release version="0.2.12" date="2026-11-16">
       <description><p>Add optional automatic launcher updates and automatic executable replacement on Windows after restarting.</p></description>
     </release>
