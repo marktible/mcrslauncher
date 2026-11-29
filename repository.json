@@ -1,0 +1,11 @@
+{
+  "application": "io.github.marktible.MCRSLauncher",
+  "release": "v0.2.14",
+  "bundle_digest": "sha256:7f38f5331f77e4d601d06f9944a75329a6fc1ce3e505b6fc70bf9f54335dd3e6",
+  "signing_key": "2D491F55DAA3468A6B08E8186B2852C4283B0388",
+  "signing_keys": [
+    "2D491F55DAA3468A6B08E8186B2852C4283B0388",
+    "A1EAF8BB930E352D62BD249C9A3247C5F31B2652"
+  ],
+  "url": "https://raw.githubusercontent.com/marktible/mcrslauncher/flatpak-repo/repo/"
+}
