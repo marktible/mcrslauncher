@@ -108,18 +108,30 @@ pub fn platform_assets(os: &str, arch: &str) -> Result<(&'static str, &'static s
     }
 }
 
+pub fn select_engine(releases: &[Release], os: &str, arch: &str) -> Result<(Release, Asset)> {
+    let (engine_name, _) = platform_assets(os, arch)?;
+    let engine = releases
+        .iter()
+        .filter(|r| !r.draft && !r.prerelease && r.assets.iter().any(|a| a.name == engine_name))
+        .max_by_key(|r| &r.published_at)
+        .context("No supported Horizon engine release is available")?;
+    let engine_asset = engine
+        .assets
+        .iter()
+        .find(|a| a.name == engine_name)
+        .unwrap()
+        .clone();
+    Ok((engine.clone(), engine_asset))
+}
+
 pub fn select_catalog(
     releases: &[Release],
     channel: Channel,
     os: &str,
     arch: &str,
 ) -> Result<Catalog> {
-    let (engine_name, game_name) = platform_assets(os, arch)?;
-    let engine = releases
-        .iter()
-        .filter(|r| !r.draft && !r.prerelease && r.assets.iter().any(|a| a.name == engine_name))
-        .max_by_key(|r| &r.published_at)
-        .context("No supported Horizon engine release is available")?;
+    let (_, game_name) = platform_assets(os, arch)?;
+    let (engine, engine_asset) = select_engine(releases, os, arch)?;
     let game = releases
         .iter()
         .filter(|r| !r.draft && r.assets.iter().any(|a| a.name == game_name))
@@ -131,13 +143,8 @@ pub fn select_catalog(
         .with_context(|| format!("No {} game release for this platform", channel.label()))?;
     Ok(Catalog {
         repository: DEFAULT_REPOSITORY.into(),
-        engine: engine.clone(),
-        engine_asset: engine
-            .assets
-            .iter()
-            .find(|a| a.name == engine_name)
-            .unwrap()
-            .clone(),
+        engine,
+        engine_asset,
         game: game.clone(),
         game_asset: game
             .assets
@@ -252,6 +259,79 @@ pub fn fetch_catalog_cancellable(
     retrying: impl Fn(usize, Duration),
 ) -> Result<Catalog> {
     fetch_catalog_for_repo(client, DEFAULT_REPOSITORY, channel, cancel, retrying)
+}
+
+pub(crate) struct GitHubEngineCatalog {
+    pub repository: String,
+    pub engine: Release,
+    pub engine_asset: Asset,
+    pub game: Option<(Release, Asset)>,
+}
+
+pub(crate) fn fetch_engine_catalog_for_repo(
+    client: &Client,
+    repository: &str,
+    channel: Channel,
+    cancel: &AtomicBool,
+    retrying: impl Fn(usize, Duration),
+) -> Result<GitHubEngineCatalog> {
+    let repository = parse_horizon_repository(repository)?;
+    let api = format!("https://api.github.com/repos/{repository}");
+    network::retry(
+        cancel,
+        &[Duration::from_secs(1), Duration::from_secs(2)],
+        retrying,
+        || fetch_engine_catalog_once(client, channel, &repository, &api, cancel),
+    )
+}
+
+fn fetch_engine_catalog_once(
+    client: &Client,
+    channel: Channel,
+    repository: &str,
+    api: &str,
+    cancel: &AtomicBool,
+) -> Result<GitHubEngineCatalog> {
+    let mut releases = Vec::new();
+    for page in 1..=4 {
+        network::check_cancel(cancel)?;
+        let url = if page == 1 {
+            format!("{api}/releases?per_page=100")
+        } else {
+            format!("{api}/releases?per_page=100&page={page}")
+        };
+        let batch: Vec<Release> = send_github_get(client, &url, repository)?.json()?;
+        if batch.is_empty() {
+            break;
+        }
+        releases.extend(batch);
+        if let Ok((engine, engine_asset)) =
+            select_engine(&releases, std::env::consts::OS, std::env::consts::ARCH)
+        {
+            let game = select_catalog(
+                &releases,
+                channel,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )
+            .ok()
+            .map(|catalog| (catalog.game, catalog.game_asset));
+            return Ok(GitHubEngineCatalog {
+                repository: repository.to_string(),
+                engine,
+                engine_asset,
+                game,
+            });
+        }
+    }
+    let (engine, engine_asset) =
+        select_engine(&releases, std::env::consts::OS, std::env::consts::ARCH)?;
+    Ok(GitHubEngineCatalog {
+        repository: repository.to_string(),
+        engine,
+        engine_asset,
+        game: None,
+    })
 }
 
 pub fn fetch_catalog_for_repo(

@@ -99,6 +99,8 @@ pub struct FileTransfer {
     seen: bool,
     finished: bool,
     initial: Option<(u64, Option<SystemTime>)>,
+    search: Option<(PathBuf, String)>,
+    ignored: Vec<PathBuf>,
 }
 
 pub enum FileProgress {
@@ -118,6 +120,29 @@ impl FileTransfer {
             seen: false,
             finished: false,
             initial,
+            search: None,
+            ignored: Vec::new(),
+        }
+    }
+
+    /// Track Horizon's game archive download across both legacy `.{version}.partial/download`
+    /// and current `.{version}.partial-<random>/download` staging directories.
+    pub fn for_version_download(versions_dir: PathBuf, version: &str, total: u64) -> Self {
+        let prefix = format!(".{version}.partial");
+        let legacy = versions_dir.join(&prefix).join("download");
+        let initial = std::fs::metadata(&legacy)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let ignored = matching_partial_downloads(&versions_dir, &prefix);
+        Self {
+            path: legacy,
+            total,
+            meter: TransferMeter::default(),
+            seen: false,
+            finished: false,
+            initial,
+            search: Some((versions_dir, prefix)),
+            ignored,
         }
     }
 
@@ -126,16 +151,29 @@ impl FileTransfer {
             return None;
         }
         let metadata = match std::fs::metadata(&self.path) {
-            Ok(metadata) => metadata,
-            Err(_) => {
+            Ok(metadata) if self.initial != Some((metadata.len(), metadata.modified().ok())) => {
+                metadata
+            }
+            other => {
+                if other.is_err() {
+                    self.initial = None;
+                }
+                let (dir, prefix) = self.search.as_ref()?;
+                let candidate = matching_partial_downloads(dir, prefix)
+                    .into_iter()
+                    .filter(|path| !self.ignored.contains(path))
+                    .max_by_key(|path| {
+                        std::fs::metadata(path)
+                            .ok()
+                            .and_then(|meta| meta.modified().ok())
+                    })?;
+                let metadata = std::fs::metadata(&candidate).ok()?;
+                self.path = candidate;
                 self.initial = None;
-                return None;
+                metadata
             }
         };
         let bytes = metadata.len();
-        if self.initial == Some((bytes, metadata.modified().ok())) {
-            return None;
-        }
         self.initial = None;
         if self.seen && self.total > 0 && bytes >= self.total {
             self.finished = true;
@@ -146,6 +184,27 @@ impl FileTransfer {
             self.meter.observe(bytes, self.total, elapsed),
         ))
     }
+}
+
+fn matching_partial_downloads(versions_dir: &std::path::Path, prefix: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(versions_dir) else {
+        return Vec::new();
+    };
+    let random_prefix = format!("{prefix}-");
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&random_prefix) {
+                let candidate = entry.path().join("download");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            None
+        })
+        .collect()
 }
 
 pub fn format_bytes(bytes: u64) -> String {

@@ -69,6 +69,35 @@ fn ignores_previous_partial_downloads_until_the_current_install_writes() {
 }
 
 #[test]
+fn follows_randomized_partial_download_directories_and_ignores_stale_ones() {
+    let directory = tempfile::tempdir().unwrap();
+    let stale = directory.path().join(".nightly-2026-12-06.partial-old");
+    fs::create_dir_all(&stale).unwrap();
+    fs::write(stale.join("download"), b"stale partial").unwrap();
+
+    let mut transfer = FileTransfer::for_version_download(
+        directory.path().to_path_buf(),
+        "nightly-2026-12-06",
+        10,
+    );
+    assert!(transfer.poll(Duration::ZERO).is_none());
+
+    let active = directory.path().join(".nightly-2026-12-06.partial-abc123");
+    fs::create_dir_all(&active).unwrap();
+    fs::write(active.join("download"), b"12345").unwrap();
+    let Some(FileProgress::Download(progress)) = transfer.poll(Duration::from_secs(1)) else {
+        panic!("missing randomized partial download progress");
+    };
+    assert_eq!(progress.fraction(), 0.5);
+
+    fs::write(active.join("download"), b"1234567890").unwrap();
+    assert!(matches!(
+        transfer.poll(Duration::from_secs(2)),
+        Some(FileProgress::Unpacking)
+    ));
+}
+
+#[test]
 fn stalled_downloads_stop_showing_an_outdated_eta() {
     let mut meter = TransferMeter::default();
     meter.observe(0, 200, Duration::ZERO);

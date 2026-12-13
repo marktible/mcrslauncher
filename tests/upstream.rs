@@ -25,6 +25,7 @@ fn fresh_setup_without_an_account_or_existing_minecraft() {
     let settings = Settings::default();
     let catalog = engine.catalog(&settings).unwrap();
     engine.ensure_engine(&catalog, &report).unwrap();
+    let catalog = engine.catalog(&settings).unwrap();
     let snapshot = engine.snapshot().unwrap();
     assert!(snapshot.accounts.is_empty());
     assert!(!snapshot.owner);
@@ -72,11 +73,6 @@ fn official_engine_and_latest_nightly_contract() {
     .unwrap();
     let settings = Settings::default();
     let catalog = engine.catalog(&settings).unwrap();
-    println!(
-        "Testing {} and {}",
-        catalog.engine.tag_name,
-        catalog.game_version().unwrap()
-    );
     let report = |output| {
         if !matches!(output, mcrslauncher::engine::Output::Progress(_)) {
             println!("{output:?}");
@@ -84,6 +80,12 @@ fn official_engine_and_latest_nightly_contract() {
     };
     engine.ensure_engine(&catalog, &report).unwrap();
     engine.verify_local_engine().unwrap();
+    let catalog = engine.catalog(&settings).unwrap();
+    println!(
+        "Testing {} and {}",
+        catalog.engine.tag_name,
+        catalog.game_version().unwrap()
+    );
     let snapshot = engine.snapshot().unwrap();
     assert!(snapshot.accounts.is_empty());
     assert!(!snapshot.owner);

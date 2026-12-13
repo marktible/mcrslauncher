@@ -173,6 +173,14 @@ impl Drop for Worker {
 }
 
 fn update_unavailable_summary(error: &anyhow::Error, for_play: bool) -> String {
+    let text = error.to_string();
+    if text.starts_with("No ") && text.contains("Horizon build is currently available") {
+        return if for_play {
+            format!("{text} Play is using your prepared installed build.")
+        } else {
+            text
+        };
+    }
     let status = error
         .chain()
         .find_map(|source| source.downcast_ref::<reqwest::Error>())
@@ -314,16 +322,30 @@ fn execute_with_catalog(
             {
                 report(Output::Stage("Checking the latest Horizon builds".into()));
                 match catalog() {
-                    Ok(catalog) => {
+                    Ok(mut catalog) => {
                         send(Event::Catalog(Box::new(catalog.clone())));
-                        let update = engine.ensure_engine(&catalog, report).and_then(|_| {
-                            if matches!(action, Action::Setup | Action::InstallGame | Action::Play)
-                            {
-                                engine.install_game(&catalog, settings, true, report)
-                            } else {
-                                Ok(())
-                            }
-                        });
+                        let update =
+                            engine
+                                .ensure_engine_updated(&catalog, report)
+                                .and_then(|updated| {
+                                    if updated
+                                        && engine.apply_engine_catalog(
+                                            &mut catalog,
+                                            settings,
+                                            report,
+                                        )?
+                                    {
+                                        send(Event::Catalog(Box::new(catalog.clone())));
+                                    }
+                                    if matches!(
+                                        action,
+                                        Action::Setup | Action::InstallGame | Action::Play
+                                    ) {
+                                        engine.install_game(&catalog, settings, true, report)
+                                    } else {
+                                        Ok(())
+                                    }
+                                });
                         if let Err(error) = update {
                             crate::network::check_cancel(&engine.cancel)?;
                             if matches!(action, Action::Play) && engine.can_play_installed()? {

@@ -1,12 +1,13 @@
 //! A narrow, argument-based bridge to Horizon's official CLI. Account secrets and the
 //! native-mod toolchain stay with upstream; this app never implements a second auth store.
 use crate::{
-    github::{self, Catalog},
-    model::{self, Account, Mod, Paths, Receipt, Settings, Snapshot},
+    github::{self, Asset, Catalog, Release},
+    model::{self, Account, Channel, Mod, Paths, Receipt, Settings, Snapshot},
     network,
     progress::{FileProgress, FileTransfer, TransferMeter, TransferProgress},
 };
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine as _;
 use serde_json::Value;
 use std::{
     fs,
@@ -104,28 +105,181 @@ impl Engine {
 
     pub fn catalog_reported(&self, settings: &Settings, report: Reporter<'_>) -> Result<Catalog> {
         let repository = settings.resolved_horizon_repository()?;
+        let retry_stage = |attempt: usize, delay: Duration| {
+            report(Output::Stage(format!(
+                "GitHub connection interrupted · retry {attempt} of 3 in {}s",
+                delay.as_secs()
+            )));
+        };
+        if self.paths.engine().exists() && self.verify_local_engine().is_ok() {
+            let github_engine = github::fetch_engine_catalog_for_repo(
+                &self.client,
+                &repository,
+                settings.channel,
+                &self.cancel,
+                retry_stage,
+            )?;
+            let (game, game_asset, has_github_game) = match github_engine.game {
+                Some((game, game_asset)) => (game, game_asset, true),
+                None => (empty_game_release(), empty_game_asset(), false),
+            };
+            let mut catalog = Catalog {
+                repository: github_engine.repository,
+                engine: github_engine.engine,
+                engine_asset: github_engine.engine_asset,
+                game,
+                game_asset,
+            };
+            if self.apply_engine_catalog(&mut catalog, settings, report)? {
+                return Ok(catalog);
+            }
+            if has_github_game {
+                return Ok(catalog);
+            }
+        }
         github::fetch_catalog_for_repo(
             &self.client,
             &repository,
             settings.channel,
             &self.cancel,
-            |attempt, delay| {
-                report(Output::Stage(format!(
-                    "GitHub connection interrupted · retry {attempt} of 3 in {}s",
-                    delay.as_secs()
-                )));
-            },
+            retry_stage,
         )
     }
 
+    /// Resolve the latest game build from the verified local Horizon engine's own signed
+    /// release catalog (`horizon-launcher --json versions`). Returns `Ok(true)` when the
+    /// engine provided a release list, or `Ok(false)` when no local engine list is available.
+    pub(crate) fn apply_engine_catalog(
+        &self,
+        catalog: &mut Catalog,
+        settings: &Settings,
+        report: Reporter<'_>,
+    ) -> Result<bool> {
+        self.check_cancel()?;
+        if !self.paths.engine().exists() || self.verify_local_engine().is_err() {
+            return Ok(false);
+        }
+        let value = match self.json(&["versions"]) {
+            Ok(value) => value,
+            Err(error) => {
+                self.check_cancel()?;
+                if self.receipt().tag != catalog.engine.tag_name {
+                    report(Output::Log(format!(
+                        "Could not query the installed Horizon engine for game builds: {error:#}"
+                    )));
+                    return Ok(false);
+                }
+                return Err(error.context("Could not check Horizon's release catalog"));
+            }
+        };
+        let Value::Array(_) = value else {
+            return Ok(false);
+        };
+        let entries: Vec<EngineVersionEntry> = serde_json::from_value(value)
+            .context("Unexpected release list from the Horizon engine")?;
+        let selected = select_engine_release(&entries, settings.channel).with_context(|| {
+            match settings.channel {
+                Channel::Stable => "No Stable Horizon build is currently available for this platform. Switch to the Nightly channel.".to_string(),
+                Channel::Nightly => "No Nightly Horizon build is currently available for this platform.".to_string(),
+            }
+        })?;
+        let (_, expected_game_asset) =
+            github::platform_assets(std::env::consts::OS, std::env::consts::ARCH)?;
+        let dist_file = self.dist_file_metadata(&selected.tag, expected_game_asset);
+        let matches_github = catalog
+            .game_version()
+            .ok()
+            .is_some_and(|version| version == selected.tag);
+        if matches_github {
+            if let Some((digest, size)) = dist_file {
+                if catalog.game_asset.digest.is_none() {
+                    catalog.game_asset.digest = digest;
+                }
+                if catalog.game_asset.size == 0 {
+                    catalog.game_asset.size = size;
+                }
+            }
+            return Ok(true);
+        }
+        let name = if selected.name.trim().is_empty() {
+            selected.tag.clone()
+        } else {
+            selected.name.clone()
+        };
+        let (digest, size) = dist_file.unwrap_or((None, 0));
+        catalog.game = Release {
+            tag_name: selected.tag.clone(),
+            name,
+            body: String::new(),
+            published_at: (!selected.date.is_empty()).then(|| selected.date.clone()),
+            prerelease: selected.prerelease,
+            draft: false,
+            assets: Vec::new(),
+        };
+        catalog.game_asset = Asset {
+            name: expected_game_asset.into(),
+            browser_download_url: String::new(),
+            url: None,
+            size,
+            digest,
+            updated_at: selected.date.clone(),
+        };
+        Ok(true)
+    }
+
+    /// Read verified archive digest and size metadata from Horizon's own signed `dist` cache.
+    fn dist_file_metadata(&self, tag: &str, asset_name: &str) -> Option<(Option<String>, u64)> {
+        let dist_root = self.paths.engine_home().join("dist");
+        let entries = fs::read_dir(dist_root).ok()?;
+        let mut best: Option<(u64, Option<String>, u64)> = None;
+        for entry in entries.flatten() {
+            let releases_path = entry.path().join("releases.json");
+            let Ok(bytes) = fs::read(&releases_path) else {
+                continue;
+            };
+            let Ok(envelope) = serde_json::from_slice::<DistReleasesEnvelope>(&bytes) else {
+                continue;
+            };
+            let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&envelope.payload)
+            else {
+                continue;
+            };
+            let Ok(payload) = serde_json::from_slice::<DistReleasesPayload>(&decoded) else {
+                continue;
+            };
+            let Some(release) = payload.tags.iter().find(|item| item.tag == tag) else {
+                continue;
+            };
+            let Some(file) = release.files.iter().find(|file| file.name == asset_name) else {
+                continue;
+            };
+            let digest = (file.sha256.len() == 64
+                && file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| format!("sha256:{}", file.sha256));
+            if best.as_ref().is_none_or(|(seq, _, _)| payload.seq >= *seq) {
+                best = Some((payload.seq, digest, file.size));
+            }
+        }
+        best.map(|(_, digest, size)| (digest, size))
+    }
+
     pub fn ensure_engine(&self, catalog: &Catalog, report: Reporter<'_>) -> Result<()> {
+        let _ = self.ensure_engine_updated(catalog, report)?;
+        Ok(())
+    }
+
+    pub(crate) fn ensure_engine_updated(
+        &self,
+        catalog: &Catalog,
+        report: Reporter<'_>,
+    ) -> Result<bool> {
         self.check_cancel()?;
         let mut receipt = self.receipt();
         if receipt.tag == catalog.engine.tag_name
             && Some(receipt.digest.as_str()) == catalog.engine_asset.digest.as_deref()
             && self.verify_local_engine().is_ok()
         {
-            return Ok(());
+            return Ok(false);
         }
         let stage = if catalog.repository == github::DEFAULT_REPOSITORY {
             "Downloading the official Horizon engine".into()
@@ -173,7 +327,7 @@ impl Engine {
             "Verified and installed {}",
             receipt.tag
         )));
-        Ok(())
+        Ok(true)
     }
 
     fn check_cancel(&self) -> Result<()> {
@@ -377,18 +531,14 @@ impl Engine {
             || !snapshot.installed.contains(&version);
         if changed {
             report(Output::Stage(format!("Installing {version}")));
-            let archive = self
-                .paths
-                .engine_home()
-                .join("versions")
-                .join(format!(".{version}.partial"))
-                .join("download");
-            self.run_process(
-                &["install", &version],
-                report,
-                false,
-                Some(FileTransfer::new(archive, catalog.game_asset.size)),
-            )?;
+            let transfer = (catalog.game_asset.size > 0).then(|| {
+                FileTransfer::for_version_download(
+                    self.paths.engine_home().join("versions"),
+                    &version,
+                    catalog.game_asset.size,
+                )
+            });
+            self.run_process(&["install", &version], report, false, transfer)?;
             receipt.game_tag = version.clone();
             receipt.game_digest = fingerprint;
             self.save_receipt(&receipt)?;
@@ -731,6 +881,92 @@ impl Engine {
     }
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+struct EngineVersionEntry {
+    tag: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    date: String,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    available_here: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct DistReleasesEnvelope {
+    payload: String,
+}
+
+#[derive(serde::Deserialize)]
+struct DistReleasesPayload {
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    tags: Vec<DistTag>,
+}
+
+#[derive(serde::Deserialize)]
+struct DistTag {
+    tag: String,
+    #[serde(default)]
+    files: Vec<DistFile>,
+}
+
+#[derive(serde::Deserialize)]
+struct DistFile {
+    name: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    size: u64,
+}
+
+fn empty_game_release() -> Release {
+    Release {
+        tag_name: String::new(),
+        name: String::new(),
+        body: String::new(),
+        published_at: None,
+        prerelease: false,
+        draft: false,
+        assets: Vec::new(),
+    }
+}
+
+fn empty_game_asset() -> Asset {
+    Asset {
+        name: String::new(),
+        browser_download_url: String::new(),
+        url: None,
+        size: 0,
+        digest: None,
+        updated_at: String::new(),
+    }
+}
+
+fn is_nightly_tag(tag: &str) -> bool {
+    tag == "nightly" || is_nightly_version(tag)
+}
+
+fn select_engine_release(
+    entries: &[EngineVersionEntry],
+    channel: Channel,
+) -> Option<&EngineVersionEntry> {
+    entries
+        .iter()
+        .filter(|entry| entry.available_here)
+        .find(|entry| match channel {
+            Channel::Nightly => is_nightly_tag(&entry.tag),
+            Channel::Stable => {
+                !entry.prerelease
+                    && !is_nightly_tag(&entry.tag)
+                    && !entry.tag.starts_with("snapshot-")
+            }
+        })
+}
+
 fn single_path_component(value: &str) -> bool {
     !value.is_empty() && value != "." && value != ".." && !value.contains(['/', '\\', ':'])
 }
@@ -986,5 +1222,174 @@ exit 1"#,
                 .iter()
                 .any(|e| matches!(e, Output::Stage(stage) if stage.contains("unpacking")))
         );
+    }
+
+    fn verified_engine_with_script(script: &str, engine_tag: &str) -> (tempfile::TempDir, Engine) {
+        let (directory, engine) = preparation_engine(script);
+        let receipt = Receipt {
+            tag: engine_tag.into(),
+            executable_sha256: github::digest_hex(&fs::read(engine.paths.engine()).unwrap()),
+            ..Receipt::default()
+        };
+        model::atomic_write(
+            &engine.paths.receipt(),
+            &serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        (directory, engine)
+    }
+
+    fn github_nightly_catalog() -> Catalog {
+        let (engine_asset_name, game_asset_name) =
+            github::platform_assets(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+        let engine_asset = Asset {
+            name: engine_asset_name.into(),
+            browser_download_url:
+                "https://github.com/horizon-rust/horizon/releases/download/launcher@0.2.109/engine"
+                    .into(),
+            url: None,
+            size: 100,
+            digest: Some(format!("sha256:{}", "a".repeat(64))),
+            updated_at: "2026-12-10T21:28:33Z".into(),
+        };
+        let game_asset = Asset {
+            name: game_asset_name.into(),
+            browser_download_url:
+                "https://github.com/horizon-rust/horizon/releases/download/nightly/game".into(),
+            url: None,
+            size: 500,
+            digest: Some(format!("sha256:{}", "b".repeat(64))),
+            updated_at: "2026-11-22T21:01:10Z".into(),
+        };
+        Catalog {
+            repository: github::DEFAULT_REPOSITORY.into(),
+            engine: Release {
+                tag_name: "launcher@0.2.109".into(),
+                name: "Horizon launcher 0.2.109".into(),
+                body: String::new(),
+                published_at: Some("2026-12-10T21:28:33Z".into()),
+                prerelease: false,
+                draft: false,
+                assets: vec![engine_asset.clone()],
+            },
+            engine_asset,
+            game: Release {
+                tag_name: "nightly".into(),
+                name: "Nightly 2026-11-22 · f1bb66f".into(),
+                body: "Old GitHub release notes".into(),
+                published_at: Some("2026-11-22T21:01:10Z".into()),
+                prerelease: true,
+                draft: false,
+                assets: vec![game_asset.clone()],
+            },
+            game_asset,
+        }
+    }
+
+    #[test]
+    fn engine_catalog_uses_newer_signed_dist_nightly_and_skips_unavailable_platforms() {
+        let (_, game_asset_name) =
+            github::platform_assets(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+        let script = r#"if [ "$1" = --json ] && [ "$2" = versions ]; then
+    printf '%s\n' '[
+        {"tag":"nightly-2026-12-08-9999999","name":"Nightly 2026-12-08 · 9999999","date":"2026-12-08","prerelease":true,"available_here":false,"installed":false},
+        {"tag":"nightly-2026-12-06-11cd443","name":"Nightly 2026-12-06 · 11cd443 · legacy (built off GitHub)","date":"2026-12-06","prerelease":false,"available_here":true,"installed":false},
+        {"tag":"nightly-2026-11-22-f1bb66f","name":"Nightly 2026-11-22 · f1bb66f","date":"2026-11-22","prerelease":true,"available_here":true,"installed":true}
+    ]'
+    exit 0
+fi
+exit 1"#;
+        let (_directory, engine) = verified_engine_with_script(script, "launcher@0.2.109");
+        let dist_dir = engine.paths.engine_home().join("dist/test-store");
+        fs::create_dir_all(&dist_dir).unwrap();
+        let expected_sha = "1".repeat(64);
+        let payload = serde_json::json!({
+            "seq": 1796938672u64,
+            "tags": [{
+                "tag": "nightly-2026-12-06-11cd443",
+                "files": [{
+                    "name": game_asset_name,
+                    "sha256": expected_sha,
+                    "size": 76472687u64
+                }]
+            }]
+        });
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&payload).unwrap());
+        fs::write(
+            dist_dir.join("releases.json"),
+            serde_json::json!({ "payload": encoded, "signatures": [] }).to_string(),
+        )
+        .unwrap();
+
+        let mut catalog = github_nightly_catalog();
+        let updated = engine
+            .apply_engine_catalog(&mut catalog, &Settings::default(), &|_| {})
+            .unwrap();
+        assert!(updated);
+        assert_eq!(
+            catalog.game_version().unwrap(),
+            "nightly-2026-12-06-11cd443"
+        );
+        assert_eq!(
+            catalog.game.name,
+            "Nightly 2026-12-06 · 11cd443 · legacy (built off GitHub)"
+        );
+        assert!(catalog.game.body.is_empty());
+        assert_eq!(
+            catalog.game_asset.digest.as_deref(),
+            Some(format!("sha256:{expected_sha}").as_str())
+        );
+        assert_eq!(catalog.game_asset.size, 76472687);
+        assert_eq!(catalog.game_asset.updated_at, "2026-12-06");
+
+        // Stable must never treat a prerelease=false Nightly as a Stable release.
+        let mut stable_catalog = github_nightly_catalog();
+        let stable_settings = Settings {
+            channel: Channel::Stable,
+            ..Settings::default()
+        };
+        let err = engine
+            .apply_engine_catalog(&mut stable_catalog, &stable_settings, &|_| {})
+            .unwrap_err();
+        assert!(err.to_string().contains("No Stable Horizon build"));
+    }
+
+    #[test]
+    fn engine_catalog_preserves_github_notes_when_matching_and_selects_stable_when_published() {
+        let script = r#"if [ "$1" = --json ] && [ "$2" = versions ]; then
+    printf '%s\n' '[
+        {"tag":"nightly-2026-11-22-f1bb66f","name":"Nightly 2026-11-22 · f1bb66f","date":"2026-11-22","prerelease":false,"available_here":true,"installed":true},
+        {"tag":"v0.3.0","name":"Horizon 0.3.0","date":"2026-12-12","prerelease":false,"available_here":true,"installed":false}
+    ]'
+    exit 0
+fi
+exit 1"#;
+        let (_directory, engine) = verified_engine_with_script(script, "launcher@0.2.109");
+
+        let mut nightly_catalog = github_nightly_catalog();
+        assert!(
+            engine
+                .apply_engine_catalog(&mut nightly_catalog, &Settings::default(), &|_| {})
+                .unwrap()
+        );
+        assert_eq!(
+            nightly_catalog.game_version().unwrap(),
+            "nightly-2026-11-22-f1bb66f"
+        );
+        assert_eq!(nightly_catalog.game.body, "Old GitHub release notes");
+
+        let mut stable_catalog = github_nightly_catalog();
+        let stable_settings = Settings {
+            channel: Channel::Stable,
+            ..Settings::default()
+        };
+        assert!(
+            engine
+                .apply_engine_catalog(&mut stable_catalog, &stable_settings, &|_| {})
+                .unwrap()
+        );
+        assert_eq!(stable_catalog.game_version().unwrap(), "v0.3.0");
+        assert_eq!(stable_catalog.game.name, "Horizon 0.3.0");
     }
 }
