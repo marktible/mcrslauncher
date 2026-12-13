@@ -25,6 +25,13 @@
   <url type="bugtracker">https://github.com/marktible/mcrslauncher/issues</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.16" date="2026-12-14">
+      <description>
+        <p>Minimal, responsive UI redesign removing decorative clutter and fixing resize clipping across all window sizes.</p>
+        <p>Added integrated mod browsing and management for Horizon's registry (mods, shaders, resource packs), Modrinth, and native GitHub mods with enable/disable toggles and updates.</p>
+        <p>Moved automatic Horizon and launcher updates to a non-blocking background updater so you can play immediately while updates download and prepare in the background.</p>
+      </description>
+    </release>
     <release version="0.2.15" date="2026-12-14">
       <description>
         <p>Resolve Horizon game updates from Horizon's signed distribution catalog instead of relying only on GitHub Releases.</p>
