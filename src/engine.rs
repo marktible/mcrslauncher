@@ -2,7 +2,10 @@
 //! native-mod toolchain stay with upstream; this app never implements a second auth store.
 use crate::{
     github::{self, Asset, Catalog, Release},
-    model::{self, Account, Channel, Mod, Paths, Receipt, Settings, Snapshot},
+    model::{
+        self, Account, BrowserMod, Channel, Mod, ModKind, ModSearchHit, ModSource, Paths, Receipt,
+        Settings, Snapshot,
+    },
     network,
     progress::{FileProgress, FileTransfer, TransferMeter, TransferProgress},
 };
@@ -31,6 +34,10 @@ pub enum Output {
 }
 
 pub type Reporter<'a> = &'a (dyn Fn(Output) + Sync);
+
+/// Serializes atomic engine-binary + receipt updates against local verification checks
+/// when background updates run concurrently with gameplay.
+static ENGINE_SWAP_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct Engine {
     pub paths: Paths,
@@ -85,6 +92,11 @@ impl Engine {
     }
 
     pub fn verify_local_engine(&self) -> Result<()> {
+        let _guard = ENGINE_SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.verify_local_engine_unlocked()
+    }
+
+    fn verify_local_engine_unlocked(&self) -> Result<()> {
         let receipt = self.receipt();
         ensure!(
             !receipt.executable_sha256.is_empty(),
@@ -274,7 +286,7 @@ impl Engine {
         report: Reporter<'_>,
     ) -> Result<bool> {
         self.check_cancel()?;
-        let mut receipt = self.receipt();
+        let receipt = self.receipt();
         if receipt.tag == catalog.engine.tag_name
             && Some(receipt.digest.as_str()) == catalog.engine_asset.digest.as_deref()
             && self.verify_local_engine().is_ok()
@@ -318,14 +330,18 @@ impl Engine {
             },
         )?;
         self.check_cancel()?;
-        github::extract_engine(&bytes, &catalog.engine_asset.name, &self.paths.engine())?;
-        receipt.tag = catalog.engine.tag_name.clone();
-        receipt.digest = catalog.engine_asset.digest.clone().unwrap_or_default();
-        receipt.executable_sha256 = github::digest_hex(&fs::read(self.paths.engine())?);
-        self.save_receipt(&receipt)?;
+        {
+            let _guard = ENGINE_SWAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            github::extract_engine(&bytes, &catalog.engine_asset.name, &self.paths.engine())?;
+            let mut receipt = self.receipt();
+            receipt.tag = catalog.engine.tag_name.clone();
+            receipt.digest = catalog.engine_asset.digest.clone().unwrap_or_default();
+            receipt.executable_sha256 = github::digest_hex(&fs::read(self.paths.engine())?);
+            self.save_receipt(&receipt)?;
+        }
         report(Output::Log(format!(
             "Verified and installed {}",
-            receipt.tag
+            catalog.engine.tag_name
         )));
         Ok(true)
     }
@@ -483,6 +499,7 @@ impl Engine {
             });
         }
         mods.sort_by(|a, b| a.id.cmp(&b.id));
+        let browser_mods = self.browser_mods(&home);
         let mut profiles = serde_json::from_value::<Vec<Account>>(accounts["accounts"].clone())?;
         // This upstream file contains public profile metadata, never authentication secrets.
         if let Ok(bytes) = fs::read(self.paths.engine_home().join("accounts.json"))
@@ -509,8 +526,204 @@ impl Engine {
                 .is_some_and(|v| v.starts_with("native-")),
             selected_version,
             mods,
+            browser_mods,
             game_home: home,
         })
+    }
+
+    fn browser_mods(&self, game_home: &std::path::Path) -> Vec<BrowserMod> {
+        let Ok(Value::Array(items)) = self.json(&["mods", "list"]) else {
+            return Vec::new();
+        };
+        let enabled_mods = enabled_mod_ids(&game_home.join("horizon-mods.txt"));
+        let enabled_packs = self.enabled_pack_files();
+        let mut out = Vec::new();
+        for item in items {
+            let Ok(entry) = serde_json::from_value::<InstalledBrowserModJson>(item) else {
+                continue;
+            };
+            let file_name = std::path::Path::new(&entry.file)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            let file_stem = std::path::Path::new(&entry.file)
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            let enabled = match entry.kind.as_str() {
+                "shader" | "resource" => enabled_packs.iter().any(|file| file == file_name),
+                "mod" => enabled_mods.iter().any(|id| {
+                    id.eq_ignore_ascii_case(&entry.project)
+                        || id.eq_ignore_ascii_case(&entry.slug)
+                        || (!file_stem.is_empty() && id.eq_ignore_ascii_case(file_stem))
+                }),
+                _ => true,
+            };
+            let title = if entry.title.trim().is_empty() {
+                entry.project.clone()
+            } else {
+                entry.title
+            };
+            let version = if !entry.number.trim().is_empty() {
+                entry.number
+            } else {
+                entry.version
+            };
+            out.push(BrowserMod {
+                project: entry.project,
+                slug: entry.slug,
+                title,
+                source: entry.source,
+                kind: entry.kind,
+                version,
+                file: entry.file,
+                page: safe_https_url(&entry.page),
+                dependency: entry.dependency,
+                enabled,
+            });
+        }
+        out.sort_by(|a, b| {
+            a.dependency
+                .cmp(&b.dependency)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+        out
+    }
+
+    fn enabled_pack_files(&self) -> Vec<String> {
+        let Ok(Value::Array(items)) = self.json(&["packs", "list"]) else {
+            return Vec::new();
+        };
+        items
+            .into_iter()
+            .filter(|item| item["enabled"].as_bool() == Some(true))
+            .filter_map(|item| item["file"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    pub fn search_mods(
+        &self,
+        query: &str,
+        source: ModSource,
+        kind: ModKind,
+        include_all: bool,
+        report: Reporter<'_>,
+    ) -> Result<Vec<ModSearchHit>> {
+        self.verify_local_engine()?;
+        let effective_kind = if source == ModSource::Modrinth && kind == ModKind::Shader {
+            ModKind::Mod
+        } else {
+            kind
+        };
+        let mut args = vec![
+            "--json",
+            "mods",
+            "search",
+            "--source",
+            source.argument(),
+            "--kind",
+            effective_kind.argument(),
+        ];
+        if include_all {
+            args.push("--everything");
+        }
+        let trimmed = query.trim();
+        let terms: Vec<&str> = trimmed.split_whitespace().collect();
+        if !terms.is_empty() {
+            args.push("--");
+            args.extend(terms);
+        }
+        report(Output::Stage(format!(
+            "Searching {} {}",
+            source.label(),
+            effective_kind.label().to_lowercase()
+        )));
+        let text = self.run(&args, report, true)?;
+        let raw: Vec<SearchHitJson> =
+            serde_json::from_str(text.trim()).context("Unexpected mod search response")?;
+        Ok(raw
+            .into_iter()
+            .map(|hit| ModSearchHit {
+                title: if hit.title.trim().is_empty() {
+                    hit.slug.clone()
+                } else {
+                    hit.title
+                },
+                id: hit.id,
+                slug: hit.slug,
+                summary: hit.summary,
+                author: hit.author,
+                downloads: hit.downloads,
+                page: safe_https_url(&hit.page),
+                support: hit.support,
+                reason: hit.reason,
+                source,
+                kind: effective_kind,
+            })
+            .collect())
+    }
+
+    pub fn install_browser_mod(
+        &self,
+        project: &str,
+        source: ModSource,
+        include_all: bool,
+        report: Reporter<'_>,
+    ) -> Result<()> {
+        self.verify_local_engine()?;
+        validate_project_id(project)?;
+        let mut args = vec!["mods", "install", "--source", source.argument()];
+        if include_all {
+            args.push("--everything");
+        }
+        args.push("--");
+        args.push(project);
+        self.run(&args, report, false)?;
+        Ok(())
+    }
+
+    pub fn toggle_browser_mod(
+        &self,
+        project: &str,
+        kind: &str,
+        file: &str,
+        enable: bool,
+        report: Reporter<'_>,
+    ) -> Result<()> {
+        self.verify_local_engine()?;
+        if matches!(kind, "shader" | "resource") {
+            let name = std::path::Path::new(file)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("Missing pack filename")?;
+            ensure!(
+                single_path_component(name) && !name.starts_with('-'),
+                "Unsafe pack filename"
+            );
+            let verb = if enable { "on" } else { "off" };
+            self.run(&["packs", verb, "--", name], report, false)?;
+        } else {
+            validate_project_id(project)?;
+            let verb = if enable { "enable" } else { "disable" };
+            self.run(&["mods", verb, "--", project], report, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_browser_mod(&self, project: &str, report: Reporter<'_>) -> Result<()> {
+        self.verify_local_engine()?;
+        validate_project_id(project)?;
+        self.run(&["mods", "remove", "--", project], report, false)?;
+        Ok(())
+    }
+
+    pub fn update_browser_mods(&self, check_only: bool, report: Reporter<'_>) -> Result<String> {
+        self.verify_local_engine()?;
+        if check_only {
+            self.run(&["mods", "update", "--check"], report, false)
+        } else {
+            self.run(&["mods", "update"], report, false)
+        }
     }
 
     pub fn install_game(
@@ -556,6 +769,49 @@ impl Engine {
         }
         self.prune_old_nightlies(&version, report);
         Ok(())
+    }
+
+    /// Download, install, and prepare an updated Horizon build in the background without
+    /// interrupting an active game session or marking native mods dirty.
+    pub(crate) fn install_game_background(
+        &self,
+        catalog: &Catalog,
+        prune: bool,
+        report: Reporter<'_>,
+    ) -> Result<bool> {
+        self.verify_local_engine()?;
+        let mut receipt = self.receipt();
+        let fingerprint = game_fingerprint(catalog);
+        let version = catalog.game_version()?;
+        let snapshot = self.snapshot()?;
+        let changed = receipt.game_tag != version
+            || receipt.game_digest != fingerprint
+            || !snapshot.installed.contains(&version);
+        if !changed {
+            return Ok(false);
+        }
+        report(Output::Stage(format!(
+            "Updating Horizon ({version}) in background"
+        )));
+        let transfer = (catalog.game_asset.size > 0).then(|| {
+            FileTransfer::for_version_download(
+                self.paths.engine_home().join("versions"),
+                &version,
+                catalog.game_asset.size,
+            )
+        });
+        self.run_process(&["install", &version], report, false, transfer)?;
+        receipt.game_tag = version.clone();
+        receipt.game_digest = fingerprint;
+        self.save_receipt(&receipt)?;
+        self.prepare_version(&version, report)?;
+        if snapshot.mods.is_empty() {
+            self.run(&["settings", "selected-version", &version], report, true)?;
+        }
+        if prune {
+            self.prune_old_nightlies(&version, report);
+        }
+        Ok(true)
     }
 
     /// Horizon removes older Nightlies only from its own update path. Installing an exact tag,
@@ -965,6 +1221,89 @@ fn select_engine_release(
                     && !entry.tag.starts_with("snapshot-")
             }
         })
+}
+
+#[derive(serde::Deserialize)]
+struct InstalledBrowserModJson {
+    #[serde(default)]
+    project: String,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    number: String,
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    page: String,
+    #[serde(default)]
+    dependency: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct SearchHitJson {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    downloads: u64,
+    #[serde(default)]
+    page: String,
+    #[serde(default)]
+    support: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn enabled_mod_ids(path: &std::path::Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let (key, value) = line.trim().split_once(':')?;
+            if value.trim() == "true" {
+                key.trim().strip_prefix("mod.").map(str::to_owned)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn safe_https_url(text: &str) -> String {
+    match url::Url::parse(text.trim()) {
+        Ok(url) if url.scheme() == "https" && url.host_str().is_some() => url.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn validate_project_id(project: &str) -> Result<()> {
+    ensure!(
+        !project.is_empty()
+            && project.len() <= 128
+            && !project.starts_with('-')
+            && !project.contains("..")
+            && project
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
+        "Invalid mod identifier"
+    );
+    Ok(())
 }
 
 fn single_path_component(value: &str) -> bool {
@@ -1391,5 +1730,97 @@ exit 1"#;
         );
         assert_eq!(stable_catalog.game_version().unwrap(), "v0.3.0");
         assert_eq!(stable_catalog.game.name, "Horizon 0.3.0");
+    }
+
+    #[test]
+    fn browser_mods_list_toggle_search_and_validation_work_cleanly() {
+        let script = r#"if [ "$1" = --json ]; then
+    case "$2" in
+        account) printf '%s\n' '{"accounts":[],"owner":false,"sign_in_configured":true}';;
+        versions) printf '%s\n' '{"installed":["nightly-2026-12-06-11cd443"],"selected":"nightly-2026-12-06-11cd443"}';;
+        instance) printf '[]\n';;
+        packs) printf '%s\n' '[{"kind":"shader","file":"vanilla.hshader","enabled":true}]';;
+        mods)
+            if [ "$3" = list ]; then
+                printf '%s\n' '[
+                    {"source":"horizon","project":"fps_overlay","slug":"fps_overlay","title":"FPS Counter","kind":"mod","version":"3.0.2","number":"3.0.2","file":"horizon-mods/fps_overlay.hmod","page":"https://playhorizon.dev/mods/fps_overlay","dependency":false},
+                    {"source":"horizon","project":"vanilla_horizon","slug":"vanilla_horizon","title":"Vanilla Horizon","kind":"shader","version":"2.11.1","number":"2.11.1","file":"shaderpacks/vanilla.hshader","page":"javascript:alert(1)","dependency":false}
+                ]'
+            elif [ "$3" = search ]; then
+                printf '%s\n' "$@" > "$HORIZON_LAUNCHER_HOME/search-args"
+                printf '%s\n' '[
+                    {"id":"zoom","slug":"zoom","title":"Zoom","summary":"Zoom in","author":"Horizon","downloads":44337,"page":"https://playhorizon.dev/mods/zoom","support":"Works","reason":null}
+                ]'
+            fi;;
+    esac
+    exit 0
+fi
+printf '%s\n' "$@" >> "$HORIZON_LAUNCHER_HOME/mod-commands"
+"#;
+        let (_directory, engine) = verified_engine_with_script(script, "launcher@0.2.109");
+        fs::write(
+            engine.paths.game_home().join("horizon-mods.txt"),
+            "mod.fps_overlay:true\n",
+        )
+        .unwrap();
+
+        let snapshot = engine.snapshot().unwrap();
+        assert_eq!(snapshot.browser_mods.len(), 2);
+        assert_eq!(snapshot.total_mods(), 2);
+        let fps = snapshot
+            .browser_mods
+            .iter()
+            .find(|m| m.project == "fps_overlay")
+            .unwrap();
+        assert!(fps.enabled);
+        assert_eq!(fps.page, "https://playhorizon.dev/mods/fps_overlay");
+        let shader = snapshot
+            .browser_mods
+            .iter()
+            .find(|m| m.project == "vanilla_horizon")
+            .unwrap();
+        assert!(shader.enabled);
+        assert!(shader.page.is_empty());
+
+        let hits = engine
+            .search_mods(
+                "--evil zoom",
+                ModSource::Horizon,
+                ModKind::Mod,
+                false,
+                &|_| {},
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Zoom");
+        let search_args =
+            fs::read_to_string(engine.paths.engine_home().join("search-args")).unwrap();
+        assert!(search_args.contains("--\n--evil\nzoom\n"));
+
+        engine
+            .toggle_browser_mod(
+                "fps_overlay",
+                "mod",
+                "horizon-mods/fps_overlay.hmod",
+                false,
+                &|_| {},
+            )
+            .unwrap();
+        engine
+            .toggle_browser_mod(
+                "vanilla_horizon",
+                "shader",
+                "shaderpacks/vanilla.hshader",
+                false,
+                &|_| {},
+            )
+            .unwrap();
+        let commands = fs::read_to_string(engine.paths.engine_home().join("mod-commands")).unwrap();
+        assert!(commands.contains("mods\ndisable\n--\nfps_overlay\n"));
+        assert!(commands.contains("packs\noff\n--\nvanilla.hshader\n"));
+
+        for invalid in ["", "-flag", "../escape", "bad id", "a/b"] {
+            assert!(validate_project_id(invalid).is_err(), "{invalid}");
+        }
     }
 }

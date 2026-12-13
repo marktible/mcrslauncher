@@ -27,11 +27,11 @@ fn main() -> eframe::Result {
         .unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("MCRS · Horizon Launcher")
+            .with_title("MCRS Launcher")
             .with_app_id(std::env::var("FLATPAK_ID").unwrap_or_else(|_| "mcrslauncher".into()))
             .with_icon(icon())
-            .with_inner_size([1140., 780.])
-            .with_min_inner_size([480., 360.])
+            .with_inner_size([880., 560.])
+            .with_min_inner_size([460., 340.])
             .with_resizable(true),
         renderer: eframe::Renderer::Glow,
         vsync: true,

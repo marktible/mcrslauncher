@@ -253,6 +253,55 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModSource {
+    #[default]
+    Horizon,
+    Modrinth,
+}
+
+impl ModSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Horizon => "Horizon",
+            Self::Modrinth => "Modrinth",
+        }
+    }
+
+    pub fn argument(self) -> &'static str {
+        match self {
+            Self::Horizon => "horizon",
+            Self::Modrinth => "modrinth",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModKind {
+    #[default]
+    Mod,
+    Shader,
+    Resource,
+}
+
+impl ModKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mod => "Mods",
+            Self::Shader => "Shaders",
+            Self::Resource => "Resource packs",
+        }
+    }
+
+    pub fn argument(self) -> &'static str {
+        match self {
+            Self::Mod => "mod",
+            Self::Shader => "shader",
+            Self::Resource => "resource",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub accounts: Vec<Account>,
@@ -261,9 +310,16 @@ pub struct Snapshot {
     pub installed: Vec<String>,
     pub selected_version: Option<String>,
     pub mods: Vec<Mod>,
+    pub browser_mods: Vec<BrowserMod>,
     pub native_build: bool,
     pub resources_ready: bool,
     pub game_home: PathBuf,
+}
+
+impl Snapshot {
+    pub fn total_mods(&self) -> usize {
+        self.browser_mods.len() + self.mods.len()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -282,6 +338,35 @@ pub struct Mod {
     pub version: String,
     pub repository: String,
     pub source_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BrowserMod {
+    pub project: String,
+    pub slug: String,
+    pub title: String,
+    pub source: String,
+    pub kind: String,
+    pub version: String,
+    pub file: String,
+    pub page: String,
+    pub dependency: bool,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModSearchHit {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub summary: String,
+    pub author: String,
+    pub downloads: u64,
+    pub page: String,
+    pub support: String,
+    pub reason: Option<String>,
+    pub source: ModSource,
+    pub kind: ModKind,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

@@ -5,26 +5,27 @@ use mcrslauncher::{
     engine::{self, Output},
     github::{self, Catalog},
     model::{
-        Account, BuildProfile, Channel, Paths, Receipt, Settings, Snapshot, UpdateCheckInterval,
+        Account, BuildProfile, Channel, ModKind, ModSearchHit, ModSource, Paths, Receipt, Settings,
+        Snapshot, UpdateCheckInterval,
     },
     profiles::{ProfileCommand, ProfileEvent, ProfileWorker, SkinFile, SkinModel},
     progress::{TransferProgress, format_duration},
     updater::{self, LauncherRelease, UpdateOutcome},
-    worker::{Action, Event, Worker, WorkerLifetime},
+    worker::{Action, BackgroundTask, BackgroundUpdater, Event, Worker, WorkerLifetime},
 };
 use std::{
     collections::{HashMap, VecDeque},
     time::{Duration, Instant, SystemTime},
 };
 
-const BG: Color32 = Color32::from_rgb(18, 21, 22);
-const PANEL: Color32 = Color32::from_rgb(23, 27, 28);
-const CARD: Color32 = Color32::from_rgb(28, 33, 33);
-const LINE: Color32 = Color32::from_rgb(44, 51, 50);
-const TEXT: Color32 = Color32::from_rgb(236, 239, 232);
-const MUTED: Color32 = Color32::from_rgb(155, 168, 161);
+const BG: Color32 = Color32::from_rgb(17, 19, 20);
+const PANEL: Color32 = Color32::from_rgb(22, 25, 27);
+const CARD: Color32 = Color32::from_rgb(27, 31, 33);
+const LINE: Color32 = Color32::from_rgb(42, 48, 51);
+const TEXT: Color32 = Color32::from_rgb(238, 241, 238);
+const MUTED: Color32 = Color32::from_rgb(143, 156, 150);
 const ACCENT: Color32 = Color32::from_rgb(238, 166, 111);
-const GREEN: Color32 = Color32::from_rgb(160, 195, 153);
+const GREEN: Color32 = Color32::from_rgb(152, 201, 150);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -52,6 +53,13 @@ enum Confirm {
     Remove(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModsTab {
+    Installed,
+    Browse,
+    GitHub,
+}
+
 #[derive(Clone, PartialEq)]
 enum AccountChoice {
     Guest,
@@ -70,6 +78,7 @@ struct SkinEditor {
 
 pub struct Launcher {
     worker: Worker,
+    updater: BackgroundUpdater,
     profiles: ProfileWorker,
     heads: HashMap<String, egui::TextureHandle>,
     skin_editor: Option<SkinEditor>,
@@ -88,9 +97,20 @@ pub struct Launcher {
     progress: Option<TransferProgress>,
     job_started: Option<Instant>,
     last_activity: String,
+    bg_jobs: usize,
+    bg_stage: String,
+    bg_progress: Option<TransferProgress>,
+    bg_started: Option<Instant>,
     error: Option<String>,
     notice: String,
     login: Option<(String, String)>,
+    mods_tab: ModsTab,
+    mod_search_query: String,
+    mod_search_source: ModSource,
+    mod_search_kind: ModKind,
+    mod_search_all: bool,
+    mod_search_results: Vec<ModSearchHit>,
+    mod_search_loaded: bool,
     mod_url: String,
     horizon_repo_input: String,
     trust_mod: bool,
@@ -127,8 +147,12 @@ impl Launcher {
         };
         let pending_check = settings.auto_check && !settings.offline_mode;
         let horizon_repo_input = settings.horizon_repository.clone();
+        let worker = Worker::new(paths.clone(), cc.egui_ctx.clone(), &lifetime);
+        let updater =
+            BackgroundUpdater::new(paths.clone(), cc.egui_ctx.clone(), worker.playing_flag());
         let mut app = Self {
-            worker: Worker::new(paths.clone(), cc.egui_ctx.clone(), &lifetime),
+            worker,
+            updater,
             profiles: ProfileWorker::new(paths.clone(), cc.egui_ctx.clone()),
             heads: HashMap::new(),
             skin_editor: None,
@@ -152,9 +176,20 @@ impl Launcher {
             progress: None,
             job_started: None,
             last_activity: String::new(),
+            bg_jobs: 0,
+            bg_stage: String::new(),
+            bg_progress: None,
+            bg_started: None,
             error: None,
             notice: String::new(),
             login: None,
+            mods_tab: ModsTab::Installed,
+            mod_search_query: String::new(),
+            mod_search_source: ModSource::Horizon,
+            mod_search_kind: ModKind::Mod,
+            mod_search_all: false,
+            mod_search_results: Vec::new(),
+            mod_search_loaded: false,
             mod_url: String::new(),
             horizon_repo_input,
             trust_mod: false,
@@ -191,6 +226,15 @@ impl Launcher {
             self.last_launcher_check = Some(Instant::now());
             self.launcher_release = None;
         }
+        if matches!(
+            action,
+            Action::Setup
+                | Action::RepairEngine
+                | Action::InstallGame
+                | Action::InstallLauncherUpdate(_)
+        ) {
+            self.updater.cancel();
+        }
         let mut settings = self.settings.clone();
         // Setup is an explicit download request, including for a locally selected
         // offline profile. Keep the saved offline-play preference unchanged.
@@ -208,6 +252,15 @@ impl Launcher {
                 self.notice.clear();
             }
             Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn start_background(&mut self, task: BackgroundTask) {
+        if self.updater.start(task, self.settings.clone()) {
+            self.bg_jobs += 1;
+            if self.bg_started.is_none() {
+                self.bg_started = Some(Instant::now());
+            }
         }
     }
 
@@ -272,6 +325,10 @@ impl Launcher {
                 Event::UpdateUnavailable(message) => self.update_unavailable = Some(message),
                 Event::LauncherRelease(release) => self.launcher_release = Some(release),
                 Event::LauncherUpdated(outcome) => self.launcher_update = Some(outcome),
+                Event::ModSearchResults(hits) => {
+                    self.mod_search_results = hits;
+                    self.mod_search_loaded = true;
+                }
                 Event::Receipt(receipt) => self.receipt = receipt,
                 Event::Done(result) => {
                     self.busy = false;
@@ -352,7 +409,69 @@ impl Launcher {
                 }
             }
         }
-        if !self.busy
+        for index in 0..64 {
+            let Ok(event) = self.updater.events.try_recv() else {
+                break;
+            };
+            match event {
+                Event::Output(Output::Log(line)) => {
+                    if self.logs.len() == 500 {
+                        self.logs.pop_front();
+                    }
+                    self.logs.push_back(line);
+                }
+                Event::Output(Output::Stage(stage)) => {
+                    self.bg_stage = stage;
+                    self.bg_progress = None;
+                }
+                Event::Output(Output::Progress(progress)) => {
+                    self.bg_progress = Some(progress);
+                }
+                Event::Snapshot(snapshot) => {
+                    let mut accounts = snapshot.accounts.clone();
+                    accounts.sort_by_key(|account| !account.selected);
+                    let _ = self
+                        .profiles
+                        .send(ProfileCommand::Load(accounts, self.settings.offline_mode));
+                    self.snapshot = snapshot;
+                }
+                Event::Catalog(catalog) => {
+                    self.update_unavailable = None;
+                    self.catalog = Some(*catalog);
+                    self.catalog_channel = self.settings.channel;
+                    self.checked_at = Some(SystemTime::now());
+                    self.last_check = Instant::now();
+                }
+                Event::UpdateUnavailable(message) => self.update_unavailable = Some(message),
+                Event::LauncherRelease(release) => self.launcher_release = Some(release),
+                Event::LauncherUpdated(outcome) => self.launcher_update = Some(outcome),
+                Event::Receipt(receipt) => self.receipt = receipt,
+                Event::Done(result) => {
+                    self.bg_jobs = self.bg_jobs.saturating_sub(1);
+                    if self.bg_jobs == 0 {
+                        self.bg_stage.clear();
+                        self.bg_progress = None;
+                        self.bg_started = None;
+                    }
+                    match result {
+                        Ok(message) if !message.is_empty() => self.notice = message,
+                        Ok(_) => {}
+                        Err(error) => {
+                            if self.logs.len() >= 500 {
+                                self.logs.pop_front();
+                            }
+                            self.logs.push_back(format!("Background update: {error}"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if index == 63 {
+                ctx.request_repaint();
+            }
+        }
+        if (!self.busy || self.playing)
+            && self.bg_jobs == 0
             && !self.settings.offline_mode
             && self.settings.auto_check
             && (self.pending_check
@@ -363,7 +482,9 @@ impl Launcher {
         {
             self.pending_check = false;
             self.last_check = Instant::now();
-            self.start(Action::CheckUpdates);
+            self.start_background(BackgroundTask::CheckHorizon {
+                auto_install: self.settings.update_before_play,
+            });
         }
         if self.settings.auto_update_launcher
             && !updater::is_flatpak()
@@ -374,9 +495,9 @@ impl Launcher {
                 .last_launcher_check
                 .map(|last| Duration::from_secs(3600).saturating_sub(last.elapsed()))
                 .unwrap_or_default();
-            if !self.busy && remaining.is_zero() {
+            if (!self.busy || self.playing) && self.bg_jobs == 0 && remaining.is_zero() {
                 self.last_launcher_check = Some(Instant::now());
-                self.start(Action::CheckLauncherUpdate);
+                self.start_background(BackgroundTask::CheckLauncher);
             }
             ctx.request_repaint_after(remaining.max(Duration::from_secs(1)));
         }
@@ -404,6 +525,7 @@ impl Launcher {
     fn engine_ready(&self) -> bool {
         !self.receipt.executable_sha256.is_empty()
     }
+
     fn has_update(&self) -> bool {
         self.catalog.as_ref().is_some_and(|c| {
             c.game_version().ok().as_deref() != Some(self.receipt.game_tag.as_str())
@@ -413,32 +535,44 @@ impl Launcher {
         })
     }
 
+    fn has_launcher_update(&self) -> bool {
+        self.launcher_update.is_some()
+            || self.launcher_release.as_ref().is_some_and(|release| {
+                release
+                    .newer_than(env!("CARGO_PKG_VERSION"))
+                    .unwrap_or(false)
+            })
+    }
+
     fn sidebar(&mut self, ctx: &egui::Context) {
-        if ctx.content_rect().width() < 900. {
+        let updates_dot = self.has_update() || self.has_launcher_update();
+        if ctx.content_rect().width() < 760. {
             egui::TopBottomPanel::top("compact_navigation")
+                .show_separator_line(true)
                 .frame(
                     Frame::new()
                         .fill(PANEL)
-                        .inner_margin(Margin::symmetric(12, 10)),
+                        .inner_margin(Margin::symmetric(12, 8)),
                 )
                 .show(ctx, |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.;
+                    ui.spacing_mut().item_spacing.x = 6.;
                     ui.horizontal_wrapped(|ui| {
                         let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(26., 30.), egui::Sense::hover());
+                            ui.allocate_exact_size(egui::vec2(20., 22.), egui::Sense::hover());
                         cube(
                             ui.painter(),
-                            rect.center() - egui::vec2(0., 5.),
-                            10.,
+                            rect.center() - egui::vec2(0., 3.5),
+                            8.,
                             ACCENT,
                         );
-                        ui.label(RichText::new("MCRS").size(19.).strong());
-                        ui.add_space(8.);
+                        ui.label(RichText::new("MCRS").size(15.).strong());
+                        ui.add_space(6.);
                         for page in Page::ALL {
-                            if ui
-                                .selectable_label(self.page == page, page.label())
-                                .clicked()
-                            {
+                            let mut label = page.label().to_string();
+                            if page == Page::Updates && updates_dot {
+                                label.push_str(" •");
+                            }
+                            if ui.selectable_label(self.page == page, label).clicked() {
                                 self.page = page;
                             }
                         }
@@ -447,126 +581,155 @@ impl Launcher {
             return;
         }
         egui::SidePanel::left("navigation")
-            .default_width(200.)
-            .width_range(180. ..=250.)
-            .resizable(true)
+            .exact_width(168.)
+            .resizable(false)
+            .show_separator_line(true)
             .frame(
                 Frame::new()
                     .fill(PANEL)
-                    .inner_margin(Margin::symmetric(16, 26)),
+                    .inner_margin(Margin::symmetric(12, 18)),
             )
             .show(ctx, |ui| {
-                let short = ui.available_height() < 540.;
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(30.), egui::Sense::hover());
-                    cube(ui.painter(), r.center() - egui::vec2(0., 4.), 13., ACCENT);
-                    ui.label(RichText::new("MCRS").size(23.).strong().color(TEXT));
+                    ui.add_space(4.);
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(22.), egui::Sense::hover());
+                    cube(ui.painter(), r.center() - egui::vec2(0., 3.5), 9.5, ACCENT);
+                    ui.label(RichText::new("MCRS").size(18.).strong().color(TEXT));
                 });
-                ui.add_space(3.);
-                ui.label(RichText::new("Horizon Launcher").size(11.).color(MUTED));
-                ui.add_space(if short { 18. } else { 36. });
+                ui.add_space(18.);
                 for page in Page::ALL {
-                    if navigation_item(ui, page, self.page == page).clicked() {
+                    let dot_indicator = page == Page::Updates && updates_dot;
+                    if navigation_item(ui, page, self.page == page, dot_indicator).clicked() {
                         self.page = page;
                     }
                     ui.add_space(2.);
                 }
-                if ui.available_height() >= if short { 64. } else { 150. } {
+                if ui.available_height() >= 48. {
                     ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                        ui.label(
-                            RichText::new(concat!("MCRS v", env!("CARGO_PKG_VERSION")))
-                                .size(11.)
-                                .color(MUTED),
-                        );
-                        ui.add_space(8.);
-                        if ui
-                            .link(RichText::new("Horizon on GitHub ↗").size(12.).color(MUTED))
-                            .clicked()
-                        {
-                            self.open(github::repository_url(&self.resolved_horizon_repository()));
-                        }
-                        if !short {
-                            ui.add_space(18.);
-                            ui.separator();
-                            ui.add_space(10.);
+                        ui.horizontal(|ui| {
+                            ui.add_space(6.);
                             ui.label(
-                                RichText::new("A little lighter.\nA new horizon.")
-                                    .size(12.)
+                                RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                    .size(11.)
                                     .color(MUTED),
                             );
-                        }
+                            ui.label(RichText::new("·").size(11.).color(LINE));
+                            if ui
+                                .link(RichText::new("GitHub ↗").size(11.).color(MUTED))
+                                .clicked()
+                            {
+                                self.open(github::repository_url(
+                                    &self.resolved_horizon_repository(),
+                                ));
+                            }
+                        });
                     });
                 }
             });
     }
 
     fn footer(&mut self, ctx: &egui::Context) {
-        let working = self.busy && !self.playing;
+        let fg_working = self.busy && !self.playing;
+        let bg_working = self.bg_jobs > 0;
+        let show_bar = fg_working || (!self.busy && bg_working && self.bg_progress.is_some());
         egui::TopBottomPanel::bottom("status")
-            .exact_height(if working { 95. } else { 45. })
+            .exact_height(if show_bar { 78. } else { 36. })
+            .show_separator_line(true)
             .frame(
                 Frame::new()
                     .fill(PANEL)
-                    .inner_margin(Margin::symmetric(20, 10)),
+                    .inner_margin(Margin::symmetric(14, 7)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    dot(ui, if self.busy { ACCENT } else { GREEN });
-                    let text = if self.busy {
-                        self.stage.as_str()
+                    dot(
+                        ui,
+                        if self.busy || bg_working {
+                            ACCENT
+                        } else {
+                            GREEN
+                        },
+                    );
+                    let status_text: String = if self.playing && bg_working {
+                        let bg = if self.bg_stage.is_empty() {
+                            "Updating in background…"
+                        } else {
+                            self.bg_stage.as_str()
+                        };
+                        format!("Horizon is running · {bg}")
+                    } else if self.busy {
+                        self.stage.clone()
+                    } else if bg_working {
+                        if self.bg_stage.is_empty() {
+                            "Checking for updates…".into()
+                        } else {
+                            self.bg_stage.clone()
+                        }
                     } else if !self.notice.is_empty() {
-                        &self.notice
+                        self.notice.clone()
                     } else {
-                        "Ready"
+                        "Ready".into()
                     };
+                    let show_cancel = self.busy || bg_working;
+                    let controls_width = if show_cancel { 150. } else { 78. };
+                    let text_width = (ui.available_width() - controls_width).max(40.);
                     ui.allocate_ui_with_layout(
-                        egui::vec2(
-                            (ui.available_width() - if self.busy { 192. } else { 110. }).max(0.),
-                            18.,
-                        ),
+                        egui::vec2(text_width, 18.),
                         Layout::left_to_right(Align::Center),
                         |ui| {
+                            ui.set_max_width(text_width);
                             ui.add(
-                                egui::Label::new(RichText::new(text).size(11.).color(MUTED))
-                                    .truncate(),
+                                egui::Label::new(
+                                    RichText::new(&status_text).size(11.).color(MUTED),
+                                )
+                                .truncate(),
                             );
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .small_button(if self.show_logs {
-                                "Hide activity"
-                            } else {
-                                "Activity log"
-                            })
+                            .small_button(if self.show_logs { "Hide logs" } else { "Logs" })
                             .clicked()
                         {
                             self.show_logs = !self.show_logs;
                         }
-                        if self.busy
-                            && ui
-                                .small_button(if self.playing { "Stop game" } else { "Cancel" })
+                        if self.busy {
+                            if ui
+                                .small_button(if self.playing { "Stop" } else { "Cancel" })
                                 .clicked()
-                        {
-                            self.worker.cancel();
+                            {
+                                self.worker.cancel();
+                            }
+                        } else if bg_working && ui.small_button("Cancel").clicked() {
+                            self.updater.cancel();
                         }
                     });
                 });
-                if working {
-                    if let Some(progress) = &self.progress {
+                if show_bar {
+                    let active_progress = if fg_working {
+                        self.progress.as_ref()
+                    } else {
+                        self.bg_progress.as_ref()
+                    };
+                    let active_started = if fg_working {
+                        self.job_started
+                    } else {
+                        self.bg_started
+                    };
+                    ui.add_space(4.);
+                    if let Some(progress) = active_progress {
                         ui.add(
                             egui::ProgressBar::new(progress.fraction())
                                 .fill(ACCENT)
-                                .desired_height(12.),
+                                .desired_height(8.),
                         );
                     } else {
                         let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 9.),
+                            egui::vec2(ui.available_width().max(20.), 6.),
                             egui::Sense::hover(),
                         );
-                        ui.painter().rect_filled(rect, 4., LINE);
-                        let elapsed = self
-                            .job_started
+                        ui.painter().rect_filled(rect, 3., LINE);
+                        let elapsed = active_started
                             .map(|t| t.elapsed().as_secs_f32())
                             .unwrap_or_default();
                         let width = rect.width() * 0.22;
@@ -577,11 +740,9 @@ impl Launcher {
                                 egui::pos2(x, rect.top()),
                                 egui::vec2(width, rect.height()),
                             ),
-                            4.,
+                            3.,
                             ACCENT,
                         );
-                        // Animate independently of the worker's much slower progress reports.
-                        // Use a short animation timer only while the bar is visible.
                         if ui.is_rect_visible(rect)
                             && !ctx.input(|i| i.viewport().minimized.unwrap_or(false))
                         {
@@ -589,177 +750,154 @@ impl Launcher {
                         }
                     }
                     let elapsed =
-                        format_duration(self.job_started.map(|t| t.elapsed()).unwrap_or_default());
-                    let detail = self
-                        .progress
-                        .as_ref()
+                        format_duration(active_started.map(|t| t.elapsed()).unwrap_or_default());
+                    let detail = active_progress
                         .map(TransferProgress::description)
                         .unwrap_or_else(|| {
-                            if self.last_activity.is_empty() {
-                                "Working…".into()
-                            } else {
+                            if fg_working && !self.last_activity.is_empty() {
                                 self.last_activity.clone()
+                            } else {
+                                "Working…".into()
                             }
                         });
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("{detail} · elapsed {elapsed}"))
+                            RichText::new(format!("{detail} · {elapsed}"))
                                 .size(11.)
                                 .color(MUTED),
                         )
                         .truncate(),
                     );
-                    // Measured progress repaints on worker events; only the elapsed clock
-                    // needs a timer when there is no animation to draw.
                     ctx.request_repaint_after(Duration::from_secs(1));
                 }
             });
     }
 
     fn play(&mut self, ui: &mut egui::Ui) {
-        let short = ui.ctx().content_rect().height() < 560.;
-        if short {
-            ui.label(RichText::new("Play").size(24.).strong());
-        } else {
-            title(ui, "Play", "Your next adventure starts here.");
+        let show_update_pill = self.has_update() || self.has_launcher_update();
+        let mut go_updates = false;
+        header_row(ui, "Play", show_update_pill, 320., |ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Update available →").size(11.).color(ACCENT))
+                        .fill(ACCENT.gamma_multiply(0.12))
+                        .stroke(Stroke::new(1_f32, ACCENT.gamma_multiply(0.35)))
+                        .corner_radius(6),
+                )
+                .clicked()
+            {
+                go_updates = true;
+            }
+        });
+        if go_updates {
+            self.page = Page::Updates;
         }
-        ui.add_space(if short { 10. } else { 24. });
-        if ui.ctx().content_rect().height() >= 600. {
-            landscape(ui);
-            ui.add_space(20.);
-        }
-        let width = ui.available_width();
-        if width >= 720. {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.;
-                self.game_card(ui, (width - 16.) * 0.57);
-                self.account_card(ui, (width - 16.) * 0.43);
-            });
-        } else {
-            self.game_card(ui, width);
-            ui.add_space(16.);
-            self.account_card(ui, width);
-        }
-        ui.add_space(20.);
-        Frame::new()
-            .inner_margin(Margin::symmetric(4, 0))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    dot(ui, if self.has_update() { ACCENT } else { GREEN });
-                    ui.label(
-                        RichText::new(if self.has_update() {
-                            "A new Horizon build is available."
-                        } else {
-                            "Discover the latest Horizon builds."
-                        })
-                        .size(12.)
-                        .color(MUTED),
-                    );
-                    if ui.link("View updates").clicked() {
-                        self.page = Page::Updates;
-                    }
-                });
-            });
-        ui.add_space(20.);
-        ui.label(
-            RichText::new("Unofficial launcher. Not affiliated with Mojang or Microsoft.")
-                .size(10.)
-                .color(MUTED),
+        ui.add_space(14.);
+        two_column(
+            self,
+            ui,
+            680.,
+            14.,
+            0.55,
+            |app, ui, w| app.game_card(ui, w),
+            |app, ui, w| app.account_card(ui, w),
         );
     }
 
     fn game_card(&mut self, ui: &mut egui::Ui, width: f32) {
-        card().show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.set_width((width - card().total_margin().sum().x).max(0.));
-                if ui.ctx().content_rect().height() >= 560. {
-                    ui.set_min_height(250.);
+        boxed_card(ui, width, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Horizon").size(18.).strong());
+                badge(ui, self.settings.channel.label(), ACCENT);
+                if self.snapshot.native_build {
+                    badge(ui, "MODDED", GREEN);
                 }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Horizon").size(21.).strong());
-                    badge(ui, self.settings.channel.label(), ACCENT);
-                    if self.snapshot.native_build {
-                        badge(ui, "MODDED", GREEN);
-                    }
-                });
-                if ui.ctx().content_rect().height() < 560. {
-                    ui.add_space(4.);
-                    self.play_button(ui);
-                    let version = self
-                        .snapshot
-                        .selected_version
-                        .as_deref()
-                        .unwrap_or("Not installed");
-                    ui.add(
-                        egui::Label::new(RichText::new(version).size(11.).color(MUTED)).truncate(),
-                    )
-                    .on_hover_text(version);
-                    return;
-                }
-                ui.label(
-                    RichText::new("Minecraft, powered by Rust.")
-                        .size(13.)
-                        .color(MUTED),
-                );
-                ui.add_space(12.);
-                ui.separator();
-                ui.add_space(10.);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Installed build").size(12.).color(MUTED));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let version = self
-                            .snapshot
-                            .selected_version
-                            .as_deref()
-                            .unwrap_or("Not installed");
-                        ui.add(egui::Label::new(RichText::new(version).size(12.)).truncate())
-                            .on_hover_text(version);
-                    });
-                });
-                ui.add_space(12.);
-                self.play_button(ui);
-                ui.add_space(4.);
-                ui.label(
-                    RichText::new(if !self.snapshot.resources_ready {
-                        "Downloads the game and resources. No account required."
-                    } else if self.settings.offline_mode || !self.snapshot.owner {
-                        "Ready for single-player and offline servers."
-                    } else if self.settings.update_before_play {
-                        "Checks for updates before playing."
-                    } else {
-                        "Using your locally installed game build"
-                    })
-                    .size(11.)
-                    .color(MUTED),
-                );
-                ui.add_space(4.);
+            });
+            ui.add_space(10.);
+            let version = self
+                .snapshot
+                .selected_version
+                .as_deref()
+                .unwrap_or("Not installed");
+            update_detail(ui, "Build", version);
+            let (state_text, state_color) =
+                if !self.engine_ready() || !self.snapshot.resources_ready {
+                    ("Setup required", ACCENT)
+                } else if self.receipt.mods_dirty {
+                    ("Mods need rebuild", ACCENT)
+                } else if self.settings.offline_mode || !self.snapshot.owner {
+                    ("Offline ready", GREEN)
+                } else if self.has_update() {
+                    ("Update available", ACCENT)
+                } else {
+                    ("Ready", GREEN)
+                };
+            update_detail_colored(ui, "Status", state_text, state_color);
+            ui.add_space(14.);
+            self.play_button(ui);
+            ui.add_space(10.);
+            ui.horizontal_wrapped(|ui| {
                 if ui
-                    .link(RichText::new("Open game folder ↗").size(12.))
+                    .link(RichText::new("Game folder ↗").size(12.).color(MUTED))
                     .clicked()
                 {
                     self.open(self.game_folder());
+                }
+                ui.label(RichText::new("·").size(12.).color(LINE));
+                let total_mods = self.snapshot.total_mods();
+                let mods_label = if total_mods == 0 {
+                    "Mods".to_string()
+                } else {
+                    format!("Mods ({total_mods})")
+                };
+                if ui
+                    .link(RichText::new(mods_label).size(12.).color(MUTED))
+                    .clicked()
+                {
+                    self.page = Page::Mods;
+                }
+                if self.has_update()
+                    && !self.settings.offline_mode
+                    && self.update_unavailable.is_none()
+                {
+                    ui.label(RichText::new("·").size(12.).color(LINE));
+                    if ui
+                        .add_enabled(
+                            !self.busy,
+                            egui::Link::new(
+                                RichText::new("Install update").size(12.).color(ACCENT),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.start(Action::InstallGame);
+                    }
                 }
             });
         });
     }
 
     fn play_button(&mut self, ui: &mut egui::Ui) {
+        let ready =
+            self.engine_ready() && self.snapshot.resources_ready && !self.receipt.mods_dirty;
         let (label, action) = if !self.engine_ready() || !self.snapshot.resources_ready {
             ("Download & set up Horizon", Action::Setup)
+        } else if self.receipt.mods_dirty {
+            ("Build & play", Action::Play)
         } else if self.settings.offline_mode || !self.snapshot.owner {
-            ("Play offline", Action::Play)
+            ("Play offline", Action::PlayNow)
         } else {
-            (
-                if self.receipt.mods_dirty {
-                    "Build & play"
-                } else {
-                    "Play Horizon"
-                },
-                Action::Play,
-            )
+            ("Play Horizon", Action::PlayNow)
         };
         if primary(ui, label, !self.busy).clicked() {
+            let launch_bg_update = ready
+                && !self.settings.offline_mode
+                && self.settings.update_before_play
+                && self.bg_jobs == 0;
             self.start(action);
+            if launch_bg_update {
+                self.start_background(BackgroundTask::CheckHorizon { auto_install: true });
+            }
         }
     }
 
@@ -843,10 +981,11 @@ impl Launcher {
                 .unwrap_or_default(),
         };
         let mut choice = None;
+        let combo_w = ui.available_width().max(120.);
         ui.add_enabled_ui(!self.busy, |ui| {
             egui::ComboBox::from_id_salt(id)
                 .selected_text(label)
-                .width(ui.available_width())
+                .width(combo_w)
                 .show_ui(ui, |ui| {
                     if ui
                         .selectable_label(active == AccountChoice::Guest, "Guest · no account")
@@ -880,11 +1019,11 @@ impl Launcher {
                     }
                 });
             ui.horizontal_wrapped(|ui| {
-                if ui.button("New offline profile").clicked() {
+                if ui.button("+ Offline").clicked() {
                     self.new_offline_account = true;
                     self.offline_account_error = None;
                 }
-                if ui.button("Microsoft sign-in").clicked() {
+                if ui.button("Sign in").clicked() {
                     let mut settings = self.settings.clone();
                     settings.offline_mode = false;
                     if self.save_account_settings(settings) {
@@ -899,144 +1038,576 @@ impl Launcher {
     }
 
     fn account_card(&mut self, ui: &mut egui::Ui, width: f32) {
-        card().show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.set_width((width - card().total_margin().sum().x).max(0.));
-                if ui.ctx().content_rect().height() >= 560. {
-                    ui.set_min_height(250.);
-                }
-                ui.label(RichText::new("Player profile").size(16.).strong());
-                ui.add_space(8.);
-                if self.settings.offline_mode || !self.snapshot.owner {
-                    let name = self
-                        .settings
-                        .selected_offline_account
-                        .as_deref()
-                        .unwrap_or("Guest");
-                    ui.horizontal(|ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(38.), egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(rect, 8., Color32::from_rgb(45, 57, 49));
-                        cube(ui.painter(), rect.center() - egui::vec2(0., 5.), 11., GREEN);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(name).size(16.).strong());
-                            ui.label(
-                                RichText::new("Local player · no sign-in needed")
-                                    .size(11.)
-                                    .color(MUTED),
-                            );
-                        });
-                    });
-                } else if let Some(account) = self
-                    .snapshot
-                    .accounts
-                    .iter()
-                    .find(|a| a.selected)
-                    .or(self.snapshot.accounts.first())
-                    .cloned()
-                {
-                    ui.horizontal(|ui| {
-                        self.profile_avatar(ui, &account, 40.);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&account.name).size(17.).strong());
-                            ui.label(RichText::new("Microsoft account").size(11.).color(GREEN));
-                        });
-                    });
+        boxed_card(ui, width, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Account").size(15.).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add_enabled(
-                            !self.settings.offline_mode,
-                            egui::Button::new("Change skin"),
+                            !self.busy,
+                            egui::Checkbox::new(&mut self.settings.offline_mode, "Offline"),
                         )
-                        .clicked()
+                        .on_hover_text("Play locally without sign-in or update checks.")
+                        .changed()
                     {
-                        self.edit_skin(account);
-                    }
-                }
-                ui.add_space(10.);
-                self.account_menu(ui, "play_account");
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Checkbox::new(&mut self.settings.offline_mode, "Offline mode"),
-                    )
-                    .on_hover_text(
-                        "Use installed resources without sign-in, downloads, or update checks.",
-                    )
-                    .changed()
-                {
-                    self.pending_check = false;
-                    self.save();
-                }
-                ui.add_space(8.);
-                ui.separator();
-                ui.add_space(4.);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("{} native mods", self.snapshot.mods.len()))
-                            .size(12.)
-                            .color(MUTED),
-                    );
-                    if ui.link("Manage mods").clicked() {
-                        self.page = Page::Mods;
+                        self.pending_check = false;
+                        self.save();
                     }
                 });
             });
+            ui.add_space(8.);
+            if self.settings.offline_mode || !self.snapshot.owner {
+                let name = self
+                    .settings
+                    .selected_offline_account
+                    .as_deref()
+                    .unwrap_or("Guest");
+                let role = if self.settings.selected_offline_account.is_some() {
+                    "Offline"
+                } else {
+                    "Guest"
+                };
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, 7., Color32::from_rgb(38, 48, 42));
+                    cube(ui.painter(), rect.center() - egui::vec2(0., 4.), 9.5, GREEN);
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(RichText::new(name).size(15.).strong()).truncate());
+                        ui.label(RichText::new(role).size(11.).color(MUTED));
+                    });
+                });
+            } else if let Some(account) = self
+                .snapshot
+                .accounts
+                .iter()
+                .find(|a| a.selected)
+                .or(self.snapshot.accounts.first())
+                .cloned()
+            {
+                ui.horizontal(|ui| {
+                    self.profile_avatar(ui, &account, 36.);
+                    let name_w = (ui.available_width() - 62.).max(60.);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(name_w, 36.),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_max_width(name_w);
+                            ui.add(
+                                egui::Label::new(RichText::new(&account.name).size(15.).strong())
+                                    .truncate(),
+                            );
+                            ui.label(RichText::new("Microsoft").size(11.).color(GREEN));
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!self.settings.offline_mode, egui::Button::new("Skin"))
+                            .clicked()
+                        {
+                            self.edit_skin(account);
+                        }
+                    });
+                });
+            }
+            ui.add_space(10.);
+            self.account_menu(ui, "play_account");
+        });
+    }
+
+    fn trigger_mod_search(&mut self) {
+        if self.busy || self.settings.offline_mode || !self.engine_ready() {
+            return;
+        }
+        let kind = if self.mod_search_source == ModSource::Modrinth
+            && self.mod_search_kind == ModKind::Shader
+        {
+            self.mod_search_kind = ModKind::Mod;
+            ModKind::Mod
+        } else {
+            self.mod_search_kind
+        };
+        self.start(Action::SearchMods {
+            query: self.mod_search_query.clone(),
+            source: self.mod_search_source,
+            kind,
+            include_all: self.mod_search_all,
         });
     }
 
     fn mods(&mut self, ui: &mut egui::Ui) {
-        title(
-            ui,
-            "Mods",
-            "Make your world your own with native Horizon mods.",
-        );
-        ui.add_space(20.);
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Add a mod from GitHub").size(16.).strong());
-            ui.add_space(12.);
-            ui.add(egui::TextEdit::singleline(&mut self.mod_url).hint_text("https://github.com/owner/horizon-mod").desired_width(f32::INFINITY).margin(egui::vec2(12., 11.)));
-            ui.add_space(8.);
-            ui.label(RichText::new("Paste a repository, branch, commit, or release URL. Java .jar mods are not supported.").size(12.).color(MUTED));
-            ui.add_space(12.);
-            ui.checkbox(&mut self.trust_mod, "I trust this source to run native code on my computer.");
-            ui.add_space(10.);
-            let valid = github::validate_mod_url(&self.mod_url);
-            if !self.mod_url.trim().is_empty() && let Err(error) = &valid {
-                ui.label(RichText::new(error.to_string()).size(11.).color(ACCENT));
-            }
-            if ui.add_enabled(!self.busy && self.trust_mod && valid.is_ok(), egui::Button::new(RichText::new("Import & build").strong().color(BG)).fill(ACCENT).min_size(egui::vec2(148., 38.))).clicked() {
-                self.trust_mod = false;
-                self.start(Action::ImportMod(self.mod_url.trim().to_string()));
+        let total_mods = self.snapshot.total_mods();
+        let installed_label = if total_mods == 0 {
+            "Installed".to_string()
+        } else {
+            format!("Installed ({total_mods})")
+        };
+        let mut next_tab = self.mods_tab;
+        let tabs = [
+            (ModsTab::Installed, installed_label.as_str()),
+            (ModsTab::Browse, "Browse"),
+            (ModsTab::GitHub, "GitHub"),
+        ];
+        header_row(ui, "Mods", true, 420., |ui| {
+            let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
+            let iter: Vec<_> = if rtl {
+                tabs.into_iter().rev().collect()
+            } else {
+                tabs.into_iter().collect()
+            };
+            for (tab, label) in iter {
+                let selected = self.mods_tab == tab;
+                let button = if selected {
+                    egui::Button::new(RichText::new(label).size(12.).strong().color(ACCENT))
+                        .fill(ACCENT.gamma_multiply(0.14))
+                        .stroke(Stroke::new(1_f32, ACCENT.gamma_multiply(0.35)))
+                } else {
+                    egui::Button::new(RichText::new(label).size(12.).color(MUTED))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1_f32, LINE))
+                };
+                if ui.add(button.corner_radius(6)).clicked() {
+                    next_tab = tab;
+                }
             }
         });
-        ui.add_space(24.);
+        if next_tab != self.mods_tab {
+            self.mods_tab = next_tab;
+        }
+        if self.mods_tab == ModsTab::Browse
+            && !self.mod_search_loaded
+            && !self.busy
+            && !self.settings.offline_mode
+            && self.engine_ready()
+        {
+            self.mod_search_loaded = true;
+            self.trigger_mod_search();
+        }
+        ui.add_space(12.);
         if self.receipt.mods_dirty {
             ui.label(
-                RichText::new("Mod changes need a successful build before play. Rebuild to retry.")
+                RichText::new("Pending native mod changes need a build before playing.")
+                    .size(12.)
                     .color(ACCENT),
             );
+            ui.add_space(8.);
         }
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(format!("Installed mods ({})", self.snapshot.mods.len()))
-                    .size(18.)
-                    .strong(),
+        match self.mods_tab {
+            ModsTab::Installed => self.mods_installed(ui),
+            ModsTab::Browse => self.mods_browse(ui),
+            ModsTab::GitHub => self.mods_github(ui),
+        }
+    }
+
+    fn mods_installed(&mut self, ui: &mut egui::Ui) {
+        let has_browser = !self.snapshot.browser_mods.is_empty();
+        let has_native = !self.snapshot.mods.is_empty();
+        if has_browser || has_native {
+            ui.horizontal_wrapped(|ui| {
+                if has_browser {
+                    if ui
+                        .add_enabled(
+                            !self.busy && !self.settings.offline_mode,
+                            egui::Button::new("Check updates"),
+                        )
+                        .clicked()
+                    {
+                        self.show_logs = true;
+                        self.start(Action::CheckBrowserModUpdates);
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.busy && !self.settings.offline_mode,
+                            egui::Button::new("Update mods"),
+                        )
+                        .clicked()
+                    {
+                        self.start(Action::UpdateBrowserMods);
+                    }
+                }
+                if has_native {
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Rebuild native"))
+                        .clicked()
+                    {
+                        self.start(Action::BuildMods);
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.busy && !self.settings.offline_mode,
+                            egui::Button::new("Update native"),
+                        )
+                        .clicked()
+                    {
+                        self.confirm = Some(Confirm::UpdateMods);
+                    }
+                }
+            });
+            ui.add_space(10.);
+        }
+        if !has_browser && !has_native {
+            full_card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("No mods installed yet.")
+                            .size(13.)
+                            .color(MUTED),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.busy && !self.settings.offline_mode && self.engine_ready(),
+                            egui::Button::new(
+                                RichText::new("Browse mods →").size(12.).strong().color(BG),
+                            )
+                            .fill(ACCENT)
+                            .corner_radius(6),
+                        )
+                        .clicked()
+                    {
+                        self.mods_tab = ModsTab::Browse;
+                    }
+                });
+            });
+            return;
+        }
+        for item in self.snapshot.browser_mods.clone() {
+            full_card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&item.title).size(14.).strong());
+                    let kind_label = match item.kind.as_str() {
+                        "shader" => "SHADER",
+                        "resource" => "RESOURCE",
+                        "modpack" => "MODPACK",
+                        _ => "MOD",
+                    };
+                    badge(ui, kind_label, ACCENT);
+                    if item.dependency {
+                        badge(ui, "DEP", MUTED);
+                    }
+                });
+                ui.label(
+                    RichText::new(format!("{} · {}", item.version, item.source))
+                        .size(11.)
+                        .color(MUTED),
+                );
+                ui.add_space(6.);
+                ui.horizontal_wrapped(|ui| {
+                    let toggle_label = if item.enabled { "Enabled" } else { "Disabled" };
+                    let toggle_btn = if item.enabled {
+                        egui::Button::new(RichText::new(toggle_label).size(12.).color(GREEN))
+                            .fill(GREEN.gamma_multiply(0.14))
+                            .stroke(Stroke::new(1_f32, GREEN.gamma_multiply(0.35)))
+                    } else {
+                        egui::Button::new(RichText::new(toggle_label).size(12.).color(MUTED))
+                    };
+                    if ui.add_enabled(!self.busy, toggle_btn).clicked() {
+                        self.start(Action::ToggleBrowserMod {
+                            project: item.project.clone(),
+                            kind: item.kind.clone(),
+                            file: item.file.clone(),
+                            enable: !item.enabled,
+                        });
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Remove"))
+                        .clicked()
+                    {
+                        self.start(Action::RemoveBrowserMod(item.project.clone()));
+                    }
+                    if !item.page.is_empty()
+                        && ui
+                            .link(RichText::new("Page ↗").size(12.).color(MUTED))
+                            .clicked()
+                    {
+                        self.open(&item.page);
+                    }
+                });
+            });
+            ui.add_space(8.);
+        }
+        for item in self.snapshot.mods.clone() {
+            full_card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&item.id).size(14.).strong());
+                    badge(ui, "NATIVE", GREEN);
+                });
+                ui.label(
+                    RichText::new(format!("{} · {}", item.repository, item.version))
+                        .size(11.)
+                        .color(MUTED),
+                );
+                ui.add_space(6.);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Remove"))
+                        .clicked()
+                    {
+                        self.confirm = Some(Confirm::Remove(item.id.clone()));
+                    }
+                    if ui
+                        .link(RichText::new("Source ↗").size(12.).color(MUTED))
+                        .clicked()
+                    {
+                        self.open(&item.source_url);
+                    }
+                });
+            });
+            ui.add_space(8.);
+        }
+    }
+
+    fn mods_browse(&mut self, ui: &mut egui::Ui) {
+        if !self.engine_ready() {
+            full_card(ui, |ui| {
+                ui.label(
+                    RichText::new("Set up Horizon on the Play page before browsing mods.")
+                        .size(12.)
+                        .color(MUTED),
+                );
+            });
+            return;
+        }
+        if self.settings.offline_mode {
+            full_card(ui, |ui| {
+                ui.label(
+                    RichText::new("Turn off Offline mode to browse and install mods.")
+                        .size(12.)
+                        .color(MUTED),
+                );
+            });
+            return;
+        }
+        let mut should_search = false;
+        full_card(ui, |ui| {
+            let before = (
+                self.mod_search_source,
+                self.mod_search_kind,
+                self.mod_search_all,
             );
             ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("mod_source")
+                    .width(96.)
+                    .selected_text(self.mod_search_source.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.mod_search_source,
+                            ModSource::Horizon,
+                            ModSource::Horizon.label(),
+                        );
+                        ui.selectable_value(
+                            &mut self.mod_search_source,
+                            ModSource::Modrinth,
+                            ModSource::Modrinth.label(),
+                        );
+                    });
+                if self.mod_search_source == ModSource::Modrinth
+                    && self.mod_search_kind == ModKind::Shader
+                {
+                    self.mod_search_kind = ModKind::Mod;
+                }
+                egui::ComboBox::from_id_salt("mod_kind")
+                    .width(126.)
+                    .selected_text(self.mod_search_kind.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.mod_search_kind,
+                            ModKind::Mod,
+                            ModKind::Mod.label(),
+                        );
+                        if self.mod_search_source == ModSource::Horizon {
+                            ui.selectable_value(
+                                &mut self.mod_search_kind,
+                                ModKind::Shader,
+                                ModKind::Shader.label(),
+                            );
+                        }
+                        ui.selectable_value(
+                            &mut self.mod_search_kind,
+                            ModKind::Resource,
+                            ModKind::Resource.label(),
+                        );
+                    });
+                if self.mod_search_source == ModSource::Modrinth {
+                    ui.checkbox(&mut self.mod_search_all, "All versions")
+                        .on_hover_text("Include mods built for other Minecraft versions.");
+                }
+            });
+            if before
+                != (
+                    self.mod_search_source,
+                    self.mod_search_kind,
+                    self.mod_search_all,
+                )
+            {
+                should_search = true;
+            }
+            ui.add_space(6.);
+            let input_w = (ui.available_width() - 82.).max(120.);
+            ui.horizontal_wrapped(|ui| {
+                let response = ui.add_enabled(
+                    !self.busy,
+                    egui::TextEdit::singleline(&mut self.mod_search_query)
+                        .hint_text("Search mods, shaders, resource packs…")
+                        .desired_width(input_w)
+                        .margin(egui::vec2(10., 7.)),
+                );
+                if response.lost_focus()
+                    && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+                    && !self.busy
+                {
+                    should_search = true;
+                }
                 if ui
                     .add_enabled(
-                        !self.busy && !self.snapshot.mods.is_empty(),
-                        egui::Button::new("Rebuild"),
+                        !self.busy,
+                        egui::Button::new(RichText::new("Search").strong().color(BG))
+                            .fill(ACCENT)
+                            .corner_radius(6),
                     )
+                    .clicked()
+                {
+                    should_search = true;
+                }
+            });
+        });
+        if should_search {
+            self.trigger_mod_search();
+        }
+        ui.add_space(10.);
+        if self.mod_search_results.is_empty() {
+            ui.label(
+                RichText::new(if self.busy {
+                    "Searching…"
+                } else {
+                    "No results. Try another query or switch between Horizon and Modrinth."
+                })
+                .size(12.)
+                .color(MUTED),
+            );
+            return;
+        }
+        for hit in self.mod_search_results.clone() {
+            let installed = self.snapshot.browser_mods.iter().any(|m| {
+                m.project.eq_ignore_ascii_case(&hit.id)
+                    || (!hit.slug.is_empty() && m.slug.eq_ignore_ascii_case(&hit.slug))
+            });
+            full_card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&hit.title).size(14.).strong());
+                    if !hit.support.is_empty() {
+                        let color = match hit.support.as_str() {
+                            "Works" => GREEN,
+                            "Partly" => ACCENT,
+                            _ => MUTED,
+                        };
+                        let resp = badge(ui, &hit.support, color);
+                        if let Some(reason) = &hit.reason {
+                            resp.on_hover_text(reason);
+                        }
+                    }
+                    if installed {
+                        badge(ui, "INSTALLED", GREEN);
+                    }
+                });
+                let meta = if hit.author.is_empty() {
+                    format!("{} downloads", format_downloads(hit.downloads))
+                } else {
+                    format!(
+                        "by {} · {} downloads",
+                        hit.author,
+                        format_downloads(hit.downloads)
+                    )
+                };
+                ui.label(RichText::new(meta).size(11.).color(MUTED));
+                if !hit.summary.trim().is_empty() {
+                    ui.add_space(4.);
+                    ui.label(
+                        RichText::new(hit.summary.trim())
+                            .size(12.)
+                            .color(TEXT.gamma_multiply(0.85)),
+                    );
+                }
+                ui.add_space(8.);
+                ui.horizontal_wrapped(|ui| {
+                    if !installed {
+                        let project = if !hit.slug.is_empty() {
+                            hit.slug.clone()
+                        } else {
+                            hit.id.clone()
+                        };
+                        let compatible = hit.support != "Doesn't run";
+                        if update_action(ui, "Install", !self.busy && compatible, true).clicked() {
+                            self.start(Action::InstallBrowserMod {
+                                project,
+                                title: hit.title.clone(),
+                                source: hit.source,
+                                include_all: self.mod_search_all,
+                            });
+                        }
+                    }
+                    if !hit.page.is_empty()
+                        && ui
+                            .link(RichText::new("Page ↗").size(12.).color(MUTED))
+                            .clicked()
+                    {
+                        self.open(&hit.page);
+                    }
+                });
+            });
+            ui.add_space(8.);
+        }
+    }
+
+    fn mods_github(&mut self, ui: &mut egui::Ui) {
+        full_card(ui, |ui| {
+            ui.label(
+                RichText::new("Import native Rust mod from GitHub")
+                    .size(14.)
+                    .strong(),
+            );
+            ui.add_space(8.);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.mod_url)
+                    .hint_text("https://github.com/owner/horizon-mod")
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::vec2(10., 8.)),
+            );
+            let valid = github::validate_mod_url(&self.mod_url);
+            if !self.mod_url.trim().is_empty()
+                && let Err(error) = &valid
+            {
+                ui.add_space(4.);
+                ui.label(RichText::new(error.to_string()).size(11.).color(ACCENT));
+            }
+            ui.add_space(8.);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.trust_mod, "Trust native code");
+                if ui
+                    .add_enabled(
+                        !self.busy && self.trust_mod && valid.is_ok(),
+                        egui::Button::new(RichText::new("Import & build").strong().color(BG))
+                            .fill(ACCENT)
+                            .corner_radius(6),
+                    )
+                    .clicked()
+                {
+                    self.trust_mod = false;
+                    self.start(Action::ImportMod(self.mod_url.trim().to_string()));
+                }
+            });
+        });
+        if !self.snapshot.mods.is_empty() {
+            ui.add_space(10.);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Rebuild"))
                     .clicked()
                 {
                     self.start(Action::BuildMods);
                 }
                 if ui
                     .add_enabled(
-                        !self.busy && !self.snapshot.mods.is_empty(),
+                        !self.busy && !self.settings.offline_mode,
                         egui::Button::new("Check updates"),
                     )
                     .clicked()
@@ -1046,7 +1617,7 @@ impl Launcher {
                 }
                 if ui
                     .add_enabled(
-                        !self.busy && !self.snapshot.mods.is_empty(),
+                        !self.busy && !self.settings.offline_mode,
                         egui::Button::new("Update & build"),
                     )
                     .clicked()
@@ -1054,90 +1625,53 @@ impl Launcher {
                     self.confirm = Some(Confirm::UpdateMods);
                 }
             });
-        });
-        ui.add_space(12.);
-        if self.snapshot.mods.is_empty() {
-            card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add_space(22.);
-                ui.vertical_centered(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.), egui::Sense::hover());
-                    cube(ui.painter(), rect.center() - egui::vec2(0., 6.), 17., GREEN);
-                    ui.add_space(8.);
-                    ui.label(RichText::new("No mods installed yet").size(17.).color(TEXT));
-                    ui.add_space(5.);
-                    ui.label(
-                        RichText::new("Add your first mod using a GitHub link above.")
-                            .size(12.)
-                            .color(MUTED),
-                    );
-                });
-                ui.add_space(22.);
-            });
         }
-        for item in self.snapshot.mods.clone() {
-            card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    let details_width = (ui.available_width() - 160.).max(160.);
-                    ui.vertical(|ui| {
-                        ui.set_max_width(details_width);
-                        ui.label(RichText::new(&item.id).size(16.).strong());
-                        ui.label(
-                            RichText::new(format!("{} · {}", item.repository, item.version))
-                                .size(11.)
-                                .color(MUTED),
-                        );
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(!self.busy, egui::Button::new("Remove"))
-                            .clicked()
-                        {
-                            self.confirm = Some(Confirm::Remove(item.id.clone()));
-                        }
-                        if ui.link("Source ↗").clicked() {
-                            self.open(&item.source_url);
-                        }
-                    });
-                });
-            });
-            ui.add_space(8.);
-        }
-        ui.add_space(12.);
-        ui.label(RichText::new("Incremental builds reuse compiled dependencies. The first native build can take several minutes and several GB of disk space.").size(11.).color(MUTED));
     }
 
     fn updates(&mut self, ui: &mut egui::Ui) {
-        title(ui, "Updates", "Manage your launcher and Horizon builds.");
-        ui.add_space(12.);
-        ui.horizontal_wrapped(|ui| {
-            let schedule = if self.settings.offline_mode {
-                "Offline mode · update checks are paused".to_string()
-            } else if self.settings.auto_check {
-                format!(
-                    "Automatic checks · {}",
-                    self.settings.update_check_interval.label()
-                )
+        let schedule = if self.settings.offline_mode {
+            "Offline".to_string()
+        } else if self.settings.auto_check {
+            self.settings.update_check_interval.label().to_string()
+        } else {
+            "Manual".to_string()
+        };
+        let mut go_settings = false;
+        header_row(ui, "Updates", true, 420., |ui| {
+            let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
+            if rtl {
+                if ui
+                    .link(RichText::new("Settings").size(12.).color(MUTED))
+                    .clicked()
+                {
+                    go_settings = true;
+                }
+                ui.label(RichText::new("·").size(12.).color(LINE));
+                ui.label(RichText::new(&schedule).size(12.).color(MUTED));
             } else {
-                "Automatic checks · Off".to_string()
-            };
-            ui.label(RichText::new(schedule).size(12.).color(MUTED));
-            if ui.link("Preferences").clicked() {
-                self.page = Page::Settings;
+                ui.label(RichText::new(&schedule).size(12.).color(MUTED));
+                ui.label(RichText::new("·").size(12.).color(LINE));
+                if ui
+                    .link(RichText::new("Settings").size(12.).color(MUTED))
+                    .clicked()
+                {
+                    go_settings = true;
+                }
             }
         });
-        ui.add_space(20.);
-        if ui.available_width() >= 800. {
-            ui.columns(2, |columns| {
-                self.launcher_updates(&mut columns[0], 284.);
-                self.horizon_updates(&mut columns[1], 284.);
-            });
-        } else {
-            self.launcher_updates(ui, 0.);
-            ui.add_space(16.);
-            self.horizon_updates(ui, 0.);
+        if go_settings {
+            self.page = Page::Settings;
         }
+        ui.add_space(14.);
+        two_column(
+            self,
+            ui,
+            700.,
+            14.,
+            0.5,
+            |app, ui, w| app.horizon_updates(ui, w),
+            |app, ui, w| app.launcher_updates(ui, w),
+        );
         let game_notes = self
             .catalog
             .as_ref()
@@ -1150,9 +1684,8 @@ impl Launcher {
             .map(|release| release.notes.clone())
             .unwrap_or_default();
         if !game_notes.trim().is_empty() || !launcher_notes.trim().is_empty() {
-            ui.add_space(16.);
-            card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            ui.add_space(12.);
+            full_card(ui, |ui| {
                 if !game_notes.trim().is_empty() {
                     ui.collapsing("Horizon release notes", |ui| {
                         release_notes(ui, "horizon_release_notes", &game_notes);
@@ -1177,34 +1710,38 @@ impl Launcher {
         }
     }
 
-    fn horizon_updates(&mut self, ui: &mut egui::Ui, minimum_height: f32) {
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(minimum_height);
-            ui.horizontal_wrapped(|ui| {
-                ui.set_min_height(32.);
-                ui.label(RichText::new("Horizon").size(18.).strong());
-                let before = self.settings.channel;
-                egui::ComboBox::from_id_salt("update_channel")
-                    .width(100.)
-                    .selected_text(self.settings.channel.label())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.settings.channel,
-                            Channel::Nightly,
-                            "Nightly",
-                        );
-                        ui.selectable_value(&mut self.settings.channel, Channel::Stable, "Stable");
-                    });
-                if before != self.settings.channel {
-                    self.catalog = None;
-                    self.checked_at = None;
-                    self.update_unavailable = None;
-                    self.save();
-                    self.pending_check = self.settings.auto_check && !self.settings.offline_mode;
-                }
+    fn horizon_updates(&mut self, ui: &mut egui::Ui, width: f32) {
+        boxed_card(ui, width, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Horizon").size(16.).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let before = self.settings.channel;
+                    egui::ComboBox::from_id_salt("update_channel")
+                        .width(88.)
+                        .selected_text(self.settings.channel.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.settings.channel,
+                                Channel::Nightly,
+                                "Nightly",
+                            );
+                            ui.selectable_value(
+                                &mut self.settings.channel,
+                                Channel::Stable,
+                                "Stable",
+                            );
+                        });
+                    if before != self.settings.channel {
+                        self.catalog = None;
+                        self.checked_at = None;
+                        self.update_unavailable = None;
+                        self.save();
+                        self.pending_check =
+                            self.settings.auto_check && !self.settings.offline_mode;
+                    }
+                });
             });
-            ui.add_space(8.);
+            ui.add_space(6.);
             let catalog = self
                 .catalog
                 .clone()
@@ -1212,11 +1749,11 @@ impl Launcher {
             let installed = self.snapshot.selected_version.is_some();
             let stale_catalog = self.update_unavailable.is_some() || self.settings.offline_mode;
             let (status, color) = if self.settings.offline_mode {
-                ("Offline mode", MUTED)
+                ("Offline", MUTED)
             } else if self.update_unavailable.is_some() {
-                ("Check unavailable", ACCENT)
+                ("Unavailable", ACCENT)
             } else if catalog.is_none() {
-                ("Not checked yet", MUTED)
+                ("Not checked", MUTED)
             } else if !installed {
                 ("Ready to install", ACCENT)
             } else if self.has_update() {
@@ -1228,7 +1765,7 @@ impl Launcher {
             ui.add_space(10.);
             update_detail(
                 ui,
-                "Installed build",
+                "Installed",
                 self.snapshot
                     .selected_version
                     .as_deref()
@@ -1237,14 +1774,14 @@ impl Launcher {
             update_detail(
                 ui,
                 if stale_catalog {
-                    "Last known build"
+                    "Last known"
                 } else {
-                    "Latest build"
+                    "Latest"
                 },
                 catalog
                     .as_ref()
                     .map(|c| c.game.name.as_str())
-                    .unwrap_or("Not checked"),
+                    .unwrap_or("—"),
             );
             let source_repo = catalog
                 .as_ref()
@@ -1254,25 +1791,16 @@ impl Launcher {
                 update_detail(ui, "Source", &source_repo);
             }
             if let Some(catalog) = &catalog {
-                update_detail(
-                    ui,
-                    if stale_catalog {
-                        "Last known engine"
-                    } else {
-                        "Latest engine"
-                    },
-                    &catalog.engine.tag_name,
-                );
-                update_detail(
-                    ui,
-                    "Published",
-                    catalog
-                        .game_asset
-                        .updated_at
-                        .split('T')
-                        .next()
-                        .unwrap_or_default(),
-                );
+                update_detail(ui, "Engine", &catalog.engine.tag_name);
+                let published = catalog
+                    .game_asset
+                    .updated_at
+                    .split('T')
+                    .next()
+                    .unwrap_or_default();
+                if !published.is_empty() {
+                    update_detail(ui, "Published", published);
+                }
             }
             ui.add_space(12.);
             let enabled = !self.busy && !self.settings.offline_mode;
@@ -1283,7 +1811,7 @@ impl Launcher {
                     } else if self.has_update() {
                         "Install update"
                     } else {
-                        "Verify installation"
+                        "Verify"
                     };
                     if update_action(ui, label, enabled, self.has_update()).clicked() {
                         self.start(Action::InstallGame);
@@ -1296,41 +1824,33 @@ impl Launcher {
                     self.start(Action::CheckUpdates);
                 }
             });
-            ui.add_space(6.);
             if let Some(message) = &self.update_unavailable {
+                ui.add_space(6.);
                 ui.label(RichText::new(message).size(11.).color(MUTED));
             } else if let Some(elapsed) = self.checked_at.and_then(|at| at.elapsed().ok()) {
+                ui.add_space(6.);
                 let checked = if elapsed.as_secs() < 60 {
                     "Checked just now".into()
                 } else if elapsed.as_secs() < 3600 {
-                    format!("Checked {} min ago", elapsed.as_secs() / 60)
+                    format!("Checked {}m ago", elapsed.as_secs() / 60)
                 } else {
-                    format!("Checked {} h ago", elapsed.as_secs() / 3600)
+                    format!("Checked {}h ago", elapsed.as_secs() / 3600)
                 };
                 ui.label(RichText::new(checked).size(11.).color(MUTED));
-            } else {
-                ui.label(
-                    RichText::new("Game builds and the Horizon engine update together.")
-                        .size(11.)
-                        .color(MUTED),
-                );
             }
         });
     }
 
-    fn launcher_updates(&mut self, ui: &mut egui::Ui, minimum_height: f32) {
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(minimum_height);
+    fn launcher_updates(&mut self, ui: &mut egui::Ui, width: f32) {
+        boxed_card(ui, width, |ui| {
             let flatpak = updater::is_flatpak();
             ui.horizontal_wrapped(|ui| {
-                ui.set_min_height(32.);
-                ui.label(RichText::new("MCRS Launcher").size(18.).strong());
+                ui.label(RichText::new("MCRS Launcher").size(16.).strong());
                 if flatpak {
                     badge(ui, "Flatpak", GREEN);
                 }
             });
-            ui.add_space(8.);
+            ui.add_space(6.);
             let newer = self.launcher_release.as_ref().is_some_and(|release| {
                 release
                     .newer_than(env!("CARGO_PKG_VERSION"))
@@ -1338,24 +1858,24 @@ impl Launcher {
             });
             let (status, color) = match &self.launcher_update {
                 Some(UpdateOutcome::Installed(_) | UpdateOutcome::PendingRestart { .. }) => {
-                    ("Restart to finish updating", GREEN)
+                    ("Restart to finish", GREEN)
                 }
-                Some(UpdateOutcome::Downloaded { .. }) => ("Update ready to install", GREEN),
-                None if self.settings.offline_mode => ("Offline mode", MUTED),
+                Some(UpdateOutcome::Downloaded { .. }) => ("Ready to install", GREEN),
+                None if self.settings.offline_mode => ("Offline", MUTED),
                 None if newer => ("Update available", ACCENT),
                 None if self.launcher_release.is_some() => ("Up to date", GREEN),
-                None => ("Not checked yet", MUTED),
+                None => ("Not checked", MUTED),
             };
             update_status(ui, status, color);
             ui.add_space(10.);
-            update_detail(ui, "Installed version", env!("CARGO_PKG_VERSION"));
+            update_detail(ui, "Installed", env!("CARGO_PKG_VERSION"));
             update_detail(
                 ui,
-                "Latest version",
+                "Latest",
                 self.launcher_release
                     .as_ref()
                     .map(|release| release.tag.as_str())
-                    .unwrap_or("Not checked"),
+                    .unwrap_or("—"),
             );
             ui.add_space(12.);
             let enabled = !self.busy && !self.settings.offline_mode;
@@ -1375,13 +1895,13 @@ impl Launcher {
                 } else if let Some(UpdateOutcome::Downloaded { binary, .. }) =
                     self.launcher_update.clone()
                 {
-                    if ui.button("Open update folder").clicked()
+                    if ui.button("Open folder").clicked()
                         && let Some(folder) = binary.parent()
                     {
                         self.open(folder);
                     }
                 } else if flatpak {
-                    if update_action(ui, "Open software updater", enabled, newer).clicked() {
+                    if update_action(ui, "Software updater", enabled, newer).clicked() {
                         self.open(format!("appstream://{}", updater::FLATPAK_ID));
                     }
                 } else if newer
@@ -1404,45 +1924,42 @@ impl Launcher {
                 }
             });
             ui.add_space(6.);
-            ui.label(
-                RichText::new(if flatpak {
-                    "Launcher updates are installed by your system."
-                } else if matches!(self.launcher_update, Some(UpdateOutcome::Downloaded { .. })) {
-                    "Close MCRS, then replace its executable with the verified download."
-                } else {
-                    "Checks the latest official MCRS release."
-                })
-                .size(11.)
-                .color(MUTED),
-            );
-            if ui
-                .add_enabled(
-                    !self.settings.offline_mode,
-                    egui::Link::new("View releases ↗"),
-                )
-                .clicked()
-            {
-                self.open(updater::RELEASES_URL);
-            }
-            if flatpak {
-                ui.collapsing("Update from a terminal", |ui| {
-                    ui.label(
-                        RichText::new(updater::FLATPAK_UPDATE_COMMAND)
-                            .monospace()
-                            .size(11.)
-                            .color(MUTED),
-                    );
-                    if ui.small_button("Copy command").clicked() {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.settings.offline_mode,
+                        egui::Link::new(RichText::new("Releases ↗").size(11.).color(MUTED)),
+                    )
+                    .clicked()
+                {
+                    self.open(updater::RELEASES_URL);
+                }
+                if flatpak {
+                    ui.label(RichText::new("·").size(11.).color(LINE));
+                    if ui
+                        .link(RichText::new("Copy update command").size(11.).color(MUTED))
+                        .clicked()
+                    {
                         ui.ctx().copy_text(updater::FLATPAK_UPDATE_COMMAND.into());
-                        self.notice = "Update command copied".into();
+                        self.notice = "Flatpak update command copied".into();
                     }
-                });
-            } else if newer
+                }
+            });
+            if matches!(self.launcher_update, Some(UpdateOutcome::Downloaded { .. })) {
+                ui.add_space(4.);
+                ui.label(
+                    RichText::new("Close MCRS and replace its executable with the download.")
+                        .size(11.)
+                        .color(MUTED),
+                );
+            } else if !flatpak
+                && newer
                 && self
                     .launcher_release
                     .as_ref()
                     .is_some_and(|release| release.asset.is_none())
             {
+                ui.add_space(4.);
                 ui.label(
                     RichText::new("Download a package for your platform from Releases.")
                         .size(11.)
@@ -1453,153 +1970,177 @@ impl Launcher {
     }
 
     fn settings(&mut self, ui: &mut egui::Ui) {
-        title(
-            ui,
-            "Settings",
-            "Your launcher, the way you like it. Changes save automatically.",
-        );
-        ui.add_space(20.);
+        ui.label(RichText::new("Settings").size(22.).strong());
+        ui.add_space(14.);
         let before = serde_json::to_string(&self.settings).unwrap_or_default();
         let previous_update_checks = (
             self.settings.auto_check,
             self.settings.update_check_interval,
         );
         let previous_repo = self.settings.horizon_repository.clone();
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("General").size(17.).strong());
-            ui.add_space(12.);
+        full_card(ui, |ui| {
+            ui.label(RichText::new("General").size(14.).strong());
+            ui.add_space(8.);
             ui.add_enabled(
                 !self.busy,
                 egui::Checkbox::new(&mut self.settings.offline_mode, "Offline mode"),
             );
-            ui.label(
-                RichText::new("Play with installed resources, without sign-in or update checks.")
-                    .size(12.)
-                    .color(MUTED),
-            );
-            ui.add_space(6.);
             ui.checkbox(
                 &mut self.settings.minimize_on_play,
-                "Minimize the launcher while playing",
+                "Minimize while playing",
             );
         });
-        ui.add_space(16.);
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Launcher updates").size(17.).strong());
-            ui.add_space(12.);
-            if updater::is_flatpak() {
-                ui.label("Launcher updates are managed by your system software updater.");
-            } else {
-                if ui.checkbox(&mut self.settings.auto_update_launcher, "Automatically update MCRS Launcher").changed() {
-                    self.last_launcher_check = None;
-                }
-                ui.label(RichText::new("Check at startup and hourly, and download verified updates. Restart from Updates when ready. Offline mode pauses automatic updates.").size(12.).color(MUTED));
-            }
-        });
-        ui.add_space(16.);
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Game updates").size(17.).strong());
-            ui.add_space(12.);
+        ui.add_space(12.);
+        full_card(ui, |ui| {
+            ui.label(RichText::new("Updates").size(14.).strong());
+            ui.add_space(8.);
             ui.add_enabled_ui(!self.settings.offline_mode, |ui| {
+                let combo_w = ui.available_width().min(220.);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Automatic update checks");
+                    ui.label("Automatic checks");
                     egui::ComboBox::from_id_salt("automatic_update_checks")
-                        .selected_text(if self.settings.auto_check { self.settings.update_check_interval.label() } else { "Never" })
+                        .width(combo_w)
+                        .selected_text(if self.settings.auto_check {
+                            self.settings.update_check_interval.label()
+                        } else {
+                            "Never"
+                        })
                         .show_ui(ui, |ui| {
-                            if ui.selectable_label(!self.settings.auto_check, "Never").clicked() {
+                            if ui
+                                .selectable_label(!self.settings.auto_check, "Never")
+                                .clicked()
+                            {
                                 self.settings.auto_check = false;
                                 self.settings.update_before_play = false;
                             }
-                            for interval in [UpdateCheckInterval::StartupOnly, UpdateCheckInterval::Every15Minutes, UpdateCheckInterval::Every30Minutes, UpdateCheckInterval::EveryHour] {
-                                if ui.selectable_label(self.settings.auto_check && self.settings.update_check_interval == interval, interval.label()).clicked() {
+                            for interval in [
+                                UpdateCheckInterval::StartupOnly,
+                                UpdateCheckInterval::Every15Minutes,
+                                UpdateCheckInterval::Every30Minutes,
+                                UpdateCheckInterval::EveryHour,
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        self.settings.auto_check
+                                            && self.settings.update_check_interval == interval,
+                                        interval.label(),
+                                    )
+                                    .clicked()
+                                {
                                     self.settings.auto_check = true;
                                     self.settings.update_check_interval = interval;
                                 }
                             }
                         });
                 });
-                ui.checkbox(&mut self.settings.update_before_play, "Check for updates and install before playing");
-                ui.label(RichText::new("Choose Never for manual updates. Check for new builds on the Updates page.").size(12.).color(MUTED));
-                ui.add_space(10.);
-                ui.label("Horizon release repository");
-                let parsed_repo = github::parse_horizon_repository(&self.horizon_repo_input);
-                let normalized_repo = parsed_repo.as_ref().ok().map(|repo| {
-                    if repo == github::DEFAULT_REPOSITORY {
-                        String::new()
-                    } else {
-                        repo.clone()
-                    }
-                });
-                let repo_changed = normalized_repo
-                    .as_ref()
-                    .is_some_and(|next| next != &self.settings.horizon_repository);
-                let mut apply_repo = false;
-                ui.horizontal_wrapped(|ui| {
-                    let response = ui.add_enabled(
-                        !self.busy,
-                        egui::TextEdit::singleline(&mut self.horizon_repo_input)
-                            .hint_text(github::DEFAULT_REPOSITORY)
-                            .desired_width(300.)
-                            .margin(egui::vec2(10., 8.)),
-                    );
-                    if response.lost_focus() && repo_changed {
-                        apply_repo = true;
-                    }
-                    if ui
-                        .add_enabled(!self.busy && repo_changed, egui::Button::new("Apply"))
-                        .clicked()
-                    {
-                        apply_repo = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.busy
-                                && (!self.settings.horizon_repository.is_empty()
-                                    || !self.horizon_repo_input.trim().is_empty()),
-                            egui::Button::new("Reset"),
+                ui.checkbox(
+                    &mut self.settings.update_before_play,
+                    "Auto-update Horizon in background",
+                )
+                .on_hover_text(
+                    "Downloads and prepares Horizon updates in the background without blocking Play.",
+                );
+                if !updater::is_flatpak()
+                    && ui
+                        .checkbox(
+                            &mut self.settings.auto_update_launcher,
+                            "Automatically download MCRS Launcher updates",
                         )
-                        .clicked()
-                    {
-                        self.horizon_repo_input.clear();
-                        self.settings.horizon_repository.clear();
+                        .changed()
+                {
+                    self.last_launcher_check = None;
+                }
+                ui.add_space(4.);
+                egui::CollapsingHeader::new(
+                    RichText::new("Custom Horizon repository")
+                        .size(12.)
+                        .color(MUTED),
+                )
+                .default_open(!self.settings.horizon_repository.is_empty())
+                .show(ui, |ui| {
+                    let parsed_repo = github::parse_horizon_repository(&self.horizon_repo_input);
+                    let normalized_repo = parsed_repo.as_ref().ok().map(|repo| {
+                        if repo == github::DEFAULT_REPOSITORY {
+                            String::new()
+                        } else {
+                            repo.clone()
+                        }
+                    });
+                    let repo_changed = normalized_repo
+                        .as_ref()
+                        .is_some_and(|next| next != &self.settings.horizon_repository);
+                    let mut apply_repo = false;
+                    let input_w = ui.available_width().min(260.);
+                    ui.horizontal_wrapped(|ui| {
+                        let response = ui.add_enabled(
+                            !self.busy,
+                            egui::TextEdit::singleline(&mut self.horizon_repo_input)
+                                .hint_text(github::DEFAULT_REPOSITORY)
+                                .desired_width(input_w)
+                                .margin(egui::vec2(8., 6.)),
+                        );
+                        if response.lost_focus() && repo_changed {
+                            apply_repo = true;
+                        }
+                        if ui
+                            .add_enabled(!self.busy && repo_changed, egui::Button::new("Apply"))
+                            .clicked()
+                        {
+                            apply_repo = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.busy
+                                    && (!self.settings.horizon_repository.is_empty()
+                                        || !self.horizon_repo_input.trim().is_empty()),
+                                egui::Button::new("Reset"),
+                            )
+                            .clicked()
+                        {
+                            self.horizon_repo_input.clear();
+                            self.settings.horizon_repository.clear();
+                        }
+                    });
+                    if apply_repo && let Some(next) = normalized_repo {
+                        self.horizon_repo_input = next.clone();
+                        self.settings.horizon_repository = next;
+                    }
+                    if let Err(error) = &parsed_repo {
+                        ui.label(RichText::new(error.to_string()).size(11.).color(ACCENT));
                     }
                 });
-                if apply_repo && let Some(next) = normalized_repo {
-                    self.horizon_repo_input = next.clone();
-                    self.settings.horizon_repository = next;
-                }
-                if let Err(error) = &parsed_repo {
-                    ui.label(RichText::new(error.to_string()).size(11.).color(ACCENT));
-                } else {
-                    ui.label(
-                        RichText::new("Leave blank for horizon-rust/horizon, or enter owner/repo or a GitHub URL.")
-                            .size(12.)
-                            .color(MUTED),
-                    );
-                }
             });
-            if self.settings.offline_mode {
-                ui.label(RichText::new("Turn off Offline mode to change update preferences.").size(12.).color(MUTED));
-            }
         });
-        ui.add_space(16.);
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Native mod builds").size(17.).strong());
-            ui.add_space(12.);
+        ui.add_space(12.);
+        full_card(ui, |ui| {
+            let combo_w = ui.available_width().min(200.);
             ui.horizontal_wrapped(|ui| {
-                ui.label("Build profile");
-                egui::ComboBox::from_id_salt("build_profile").selected_text(match self.settings.build_profile { BuildProfile::Performance => "Performance", BuildProfile::Release => "Release", BuildProfile::Dev => "Development" }).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.settings.build_profile, BuildProfile::Performance, "Performance · fast incremental rebuilds");
-                    ui.selectable_value(&mut self.settings.build_profile, BuildProfile::Release, "Release · thin LTO, slower builds");
-                    ui.selectable_value(&mut self.settings.build_profile, BuildProfile::Dev, "Development · quickest build, slower game");
-                });
+                ui.label(RichText::new("Native mod profile").size(14.).strong());
+                egui::ComboBox::from_id_salt("build_profile")
+                    .width(combo_w)
+                    .selected_text(match self.settings.build_profile {
+                        BuildProfile::Performance => "Performance",
+                        BuildProfile::Release => "Release",
+                        BuildProfile::Dev => "Development",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.settings.build_profile,
+                            BuildProfile::Performance,
+                            "Performance · fast rebuilds",
+                        );
+                        ui.selectable_value(
+                            &mut self.settings.build_profile,
+                            BuildProfile::Release,
+                            "Release · thin LTO",
+                        );
+                        ui.selectable_value(
+                            &mut self.settings.build_profile,
+                            BuildProfile::Dev,
+                            "Development · quickest build",
+                        );
+                    });
             });
-            ui.add_space(6.);
-            ui.label(RichText::new("Performance is recommended for everyday play. Rebuild mods after changing this setting.").size(12.).color(MUTED));
         });
         if before != serde_json::to_string(&self.settings).unwrap_or_default() {
             if previous_repo != self.settings.horizon_repository {
@@ -1620,67 +2161,128 @@ impl Launcher {
             }
             self.save();
         }
-        ui.add_space(16.);
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Player profiles").size(17.).strong());
-            ui.add_space(10.);
-            self.account_menu(ui, "settings_account");
+        ui.add_space(12.);
+        full_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Accounts").size(14.).strong());
+                ui.add_space(8.);
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("+ Offline"))
+                    .clicked()
+                {
+                    self.new_offline_account = true;
+                    self.offline_account_error = None;
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Sign in"))
+                    .clicked()
+                {
+                    let mut settings = self.settings.clone();
+                    settings.offline_mode = false;
+                    if self.save_account_settings(settings) {
+                        self.start(Action::SignIn);
+                    }
+                }
+            });
+            if !self.settings.offline_accounts.is_empty() || !self.snapshot.accounts.is_empty() {
+                ui.add_space(8.);
+            }
             for name in self.settings.offline_accounts.clone() {
+                let active = self.settings.selected_offline_account.as_deref()
+                    == Some(name.as_str())
+                    && (self.settings.offline_mode || !self.snapshot.owner);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("{name} · offline"));
-                    if self.settings.selected_offline_account.as_deref() == Some(name.as_str()) && (self.settings.offline_mode || !self.snapshot.owner) {
+                    ui.label(&name);
+                    ui.label(RichText::new("offline").size(11.).color(MUTED));
+                    if active {
                         badge(ui, "ACTIVE", GREEN);
                     }
-                    if ui.add_enabled(!self.busy, egui::Button::new("Remove offline account")).clicked() {
+                    if !active
+                        && ui
+                            .add_enabled(!self.busy, egui::Button::new("Use"))
+                            .clicked()
+                    {
+                        self.choose_account(AccountChoice::Offline(name.clone()));
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Remove"))
+                        .clicked()
+                    {
                         let mut settings = self.settings.clone();
                         match settings.remove_offline_account(&name) {
-                            Ok(()) => { self.save_account_settings(settings); }
+                            Ok(()) => {
+                                self.save_account_settings(settings);
+                            }
                             Err(error) => self.error = Some(error.to_string()),
                         }
                     }
                 });
             }
-            ui.label(RichText::new("Offline profiles are local names. Removing one keeps your worlds and game files.").size(11.).color(MUTED));
             for account in self.snapshot.accounts.clone() {
+                let active = account.selected && !self.settings.offline_mode;
                 ui.horizontal_wrapped(|ui| {
-                    self.profile_avatar(ui, &account, 28.);
+                    self.profile_avatar(ui, &account, 24.);
                     ui.label(RichText::new(&account.name).strong());
-                    if account.selected { badge(ui, "ACTIVE", GREEN); }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(!self.settings.offline_mode, egui::Button::new("Change skin")).clicked() { self.edit_skin(account.clone()); }
-                        if ui.add_enabled(!self.busy, egui::Button::new("Sign out")).clicked() { self.start(Action::SignOut(account.uuid.clone())); }
-                        if ui.add_enabled(!self.busy, egui::Button::new("Use Microsoft account")).clicked() { self.choose_account(AccountChoice::Microsoft(account.uuid.clone())); }
-                    });
+                    if active {
+                        badge(ui, "ACTIVE", GREEN);
+                    }
+                    if !active
+                        && ui
+                            .add_enabled(!self.busy, egui::Button::new("Use"))
+                            .clicked()
+                    {
+                        self.choose_account(AccountChoice::Microsoft(account.uuid.clone()));
+                    }
+                    if ui
+                        .add_enabled(!self.settings.offline_mode, egui::Button::new("Skin"))
+                        .clicked()
+                    {
+                        self.edit_skin(account.clone());
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Sign out"))
+                        .clicked()
+                    {
+                        self.start(Action::SignOut(account.uuid.clone()));
+                    }
                 });
-                ui.add_space(8.);
+            }
+            if self.settings.offline_accounts.is_empty() && self.snapshot.accounts.is_empty() {
+                ui.add_space(6.);
+                ui.label(
+                    RichText::new("Playing as Guest. Sign in or add an offline profile.")
+                        .size(12.)
+                        .color(MUTED),
+                );
             }
             if self.engine_ready() && !self.snapshot.sign_in_configured {
-                ui.label(RichText::new("This engine has no Microsoft application ID configured. Use an official release, or set HORIZON_MSA_CLIENT_ID before starting MCRS.").size(11.).color(ACCENT));
+                ui.add_space(6.);
+                ui.label(
+                    RichText::new("This engine has no Microsoft application ID configured.")
+                        .size(11.)
+                        .color(ACCENT),
+                );
             }
-            ui.add_space(6.);
-            ui.label(RichText::new("Authentication and credentials are managed by Horizon's official engine and your system keychain.").size(11.).color(MUTED));
         });
-        ui.add_space(16.);
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Storage & support").size(17.).strong());
-            ui.add_space(10.);
+        ui.add_space(12.);
+        full_card(ui, |ui| {
+            ui.label(RichText::new("Storage").size(14.).strong());
+            ui.add_space(6.);
             ui.label(
                 RichText::new(self.paths.root.display().to_string())
                     .size(11.)
                     .color(MUTED),
             );
-            ui.add_space(10.);
+            ui.add_space(8.);
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Open game folder").clicked() {
+                if ui.button("Game folder").clicked() {
                     self.open(self.game_folder());
                 }
-                if ui.button("Open data folder").clicked() {
+                if ui.button("Data folder").clicked() {
                     self.open(self.paths.root.clone());
                 }
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Refresh library"))
+                    .add_enabled(!self.busy, egui::Button::new("Refresh"))
                     .clicked()
                 {
                     self.start(Action::Refresh);
@@ -1689,13 +2291,10 @@ impl Launcher {
                     .add_enabled(!self.busy, egui::Button::new("Restore engine"))
                     .clicked()
                 {
-                    // Setup repairs a missing/modified binary using the trusted release digest.
                     self.start(Action::RepairEngine);
                 }
             });
         });
-        ui.add_space(15.);
-        ui.label(RichText::new("Native Rust UI · event-driven rendering · bounded logs · no bundled browser runtime").size(11.).color(MUTED));
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -1992,10 +2591,10 @@ impl eframe::App for Launcher {
             .frame(
                 Frame::new()
                     .fill(BG)
-                    .inner_margin(if ctx.content_rect().width() < 900. {
-                        Margin::symmetric(16, 16)
+                    .inner_margin(if ctx.content_rect().width() < 760. {
+                        Margin::symmetric(14, 14)
                     } else {
-                        Margin::symmetric(30, 24)
+                        Margin::symmetric(24, 20)
                     }),
             )
             .show(ctx, |ui| {
@@ -2008,14 +2607,25 @@ impl eframe::App for Launcher {
                     })
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
-                        if let Some(error) = self.error.clone() {
-                            Frame::new()
-                                .fill(Color32::from_rgb(63, 36, 32))
-                                .inner_margin(12)
-                                .corner_radius(6)
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.vertical(|ui| {
+                        // Reserve a few pixels for the scrollbar so cards never clip on resize.
+                        let content_w = (ui.available_width() - 6.).clamp(180., 860.);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(content_w, 0.),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_width(content_w);
+                                ui.set_max_width(content_w);
+                                if let Some(error) = self.error.clone() {
+                                    let frame = Frame::new()
+                                        .fill(Color32::from_rgb(56, 30, 27))
+                                        .stroke(Stroke::new(1_f32, Color32::from_rgb(120, 62, 54)))
+                                        .inner_margin(10)
+                                        .corner_radius(8);
+                                    let inner_w =
+                                        (content_w - frame.total_margin().sum().x - 2.).max(100.);
+                                    frame.show(ui, |ui| {
+                                        ui.set_width(inner_w);
+                                        ui.set_max_width(inner_w);
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(error)
@@ -2024,19 +2634,21 @@ impl eframe::App for Launcher {
                                             )
                                             .wrap(),
                                         );
+                                        ui.add_space(6.);
                                         if ui.small_button("Dismiss").clicked() {
                                             self.error = None;
                                         }
                                     });
-                                });
-                            ui.add_space(12.);
-                        }
-                        match self.page {
-                            Page::Play => self.play(ui),
-                            Page::Mods => self.mods(ui),
-                            Page::Updates => self.updates(ui),
-                            Page::Settings => self.settings(ui),
-                        }
+                                    ui.add_space(12.);
+                                }
+                                match self.page {
+                                    Page::Play => self.play(ui),
+                                    Page::Mods => self.mods(ui),
+                                    Page::Updates => self.updates(ui),
+                                    Page::Settings => self.settings(ui),
+                                }
+                            },
+                        );
                     });
             });
         self.dialogs(ctx);
@@ -2044,14 +2656,124 @@ impl eframe::App for Launcher {
     }
 }
 
+fn boxed_card(ui: &mut egui::Ui, outer_width: f32, body: impl FnOnce(&mut egui::Ui)) {
+    let frame = card();
+    let inner_w = (outer_width - frame.total_margin().sum().x - 2.).max(120.);
+    frame.show(ui, |ui| {
+        ui.set_width(inner_w);
+        ui.set_max_width(inner_w);
+        ui.vertical(body);
+    });
+}
+
+fn full_card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    boxed_card(ui, ui.available_width(), body);
+}
+
+fn two_column<T>(
+    state: &mut T,
+    ui: &mut egui::Ui,
+    min_width: f32,
+    gap: f32,
+    left_ratio: f32,
+    left: impl FnOnce(&mut T, &mut egui::Ui, f32),
+    right: impl FnOnce(&mut T, &mut egui::Ui, f32),
+) {
+    let total = ui.available_width();
+    if total >= min_width {
+        let left_w = ((total - gap) * left_ratio).floor();
+        let right_w = (total - gap - left_w).max(120.);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, 0.),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(left_w);
+                    ui.set_max_width(left_w);
+                    left(state, ui, left_w);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(right_w, 0.),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(right_w);
+                    ui.set_max_width(right_w);
+                    right(state, ui, right_w);
+                },
+            );
+        });
+    } else {
+        left(state, ui, total);
+        ui.add_space(gap);
+        right(state, ui, total);
+    }
+}
+
+fn header_row(
+    ui: &mut egui::Ui,
+    heading: &str,
+    has_actions: bool,
+    min_inline_width: f32,
+    actions: impl FnOnce(&mut egui::Ui),
+) {
+    if !has_actions {
+        ui.label(RichText::new(heading).size(22.).strong());
+        return;
+    }
+    if ui.available_width() >= min_inline_width {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(heading).size(22.).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), actions);
+        });
+    } else {
+        ui.label(RichText::new(heading).size(22.).strong());
+        ui.add_space(6.);
+        ui.horizontal_wrapped(actions);
+    }
+}
+
 fn update_detail(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(12.).color(MUTED));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add(egui::Label::new(RichText::new(value).size(12.)).truncate())
-                .on_hover_text(value);
-        });
+        let value_w = (ui.available_width() - 8.).max(40.);
+        ui.allocate_ui_with_layout(
+            egui::vec2(value_w, 18.),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.set_max_width(value_w);
+                ui.add(egui::Label::new(RichText::new(value).size(12.)).truncate())
+                    .on_hover_text(value);
+            },
+        );
     });
+}
+
+fn update_detail_colored(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.).color(MUTED));
+        let value_w = (ui.available_width() - 8.).max(40.);
+        ui.allocate_ui_with_layout(
+            egui::vec2(value_w, 18.),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.set_max_width(value_w);
+                ui.add(egui::Label::new(RichText::new(value).size(12.).color(color)).truncate());
+                dot(ui, color);
+            },
+        );
+    });
+}
+
+fn format_downloads(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.)
+    } else if count >= 1_000 {
+        format!("{:.1}k", count as f64 / 1_000.)
+    } else {
+        count.to_string()
+    }
 }
 
 fn update_status(ui: &mut egui::Ui, text: &str, color: Color32) {
@@ -2179,15 +2901,15 @@ fn configure(ctx: &egui::Context) {
         &mut visuals.widgets.hovered,
         &mut visuals.widgets.active,
     ] {
-        widget.corner_radius = CornerRadius::same(4);
+        widget.corner_radius = CornerRadius::same(6);
     }
     ctx.set_visuals(visuals);
     ctx.style_mut(|s| {
         s.wrap_mode = Some(egui::TextWrapMode::Wrap);
-        s.spacing.item_spacing = egui::vec2(8., 8.);
-        s.spacing.button_padding = egui::vec2(12., 8.);
+        s.spacing.item_spacing = egui::vec2(8., 7.);
+        s.spacing.button_padding = egui::vec2(10., 6.);
         s.spacing.interact_size.y = 24.;
-        s.spacing.combo_width = 220.;
+        s.spacing.combo_width = 200.;
         s.text_styles
             .insert(egui::TextStyle::Body, FontId::proportional(13.));
         s.text_styles
@@ -2195,17 +2917,17 @@ fn configure(ctx: &egui::Context) {
     });
 }
 
-fn navigation_item(ui: &mut egui::Ui, page: Page, active: bool) -> egui::Response {
+fn navigation_item(ui: &mut egui::Ui, page: Page, active: bool, indicator: bool) -> egui::Response {
     let response = ui.add_sized(
-        [ui.available_width(), 44.],
+        [ui.available_width(), 38.],
         egui::Button::new("")
             .fill(if active {
-                Color32::from_rgb(49, 43, 36)
+                Color32::from_rgb(44, 39, 34)
             } else {
                 Color32::TRANSPARENT
             })
             .stroke(Stroke::NONE)
-            .corner_radius(8),
+            .corner_radius(7),
     );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), page.label())
@@ -2217,54 +2939,74 @@ fn navigation_item(ui: &mut egui::Ui, page: Page, active: bool) -> egui::Respons
     } else {
         MUTED
     };
-    let center = response.rect.left_center() + egui::vec2(22., 0.);
     let painter = ui.painter();
+    if active {
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                response.rect.left_top() + egui::vec2(0., 8.),
+                response.rect.left_bottom() + egui::vec2(2.5, -8.),
+            ),
+            2.,
+            ACCENT,
+        );
+    }
+    let center = response.rect.left_center() + egui::vec2(20., 0.);
     let stroke = Stroke::new(1.5_f32, color);
     match page {
         Page::Play => {
             painter.add(egui::Shape::convex_polygon(
                 vec![
-                    center + egui::vec2(-5., -7.),
-                    center + egui::vec2(7., 0.),
-                    center + egui::vec2(-5., 7.),
+                    center + egui::vec2(-4.5, -6.),
+                    center + egui::vec2(6., 0.),
+                    center + egui::vec2(-4.5, 6.),
                 ],
                 color,
                 Stroke::NONE,
             ));
         }
-        Page::Mods => cube(painter, center - egui::vec2(0., 4.), 8., color),
+        Page::Mods => cube(painter, center - egui::vec2(0., 3.5), 7., color),
         Page::Updates => {
-            painter.circle_stroke(center, 7., stroke);
+            painter.circle_stroke(center, 6.5, stroke);
             painter.line_segment(
-                [center + egui::vec2(0., 4.), center + egui::vec2(0., -4.)],
+                [center + egui::vec2(0., 3.5), center + egui::vec2(0., -3.5)],
                 stroke,
             );
             painter.line_segment(
-                [center + egui::vec2(-3., -1.), center + egui::vec2(0., -4.)],
+                [
+                    center + egui::vec2(-2.5, -1.),
+                    center + egui::vec2(0., -3.5),
+                ],
                 stroke,
             );
             painter.line_segment(
-                [center + egui::vec2(3., -1.), center + egui::vec2(0., -4.)],
+                [center + egui::vec2(2.5, -1.), center + egui::vec2(0., -3.5)],
                 stroke,
             );
         }
         Page::Settings => {
-            for (y, offset) in [(-6., 3.), (0., -3.), (6., 1.)] {
+            for (y, offset) in [(-5., 2.5), (0., -2.5), (5., 1.)] {
                 painter.line_segment(
-                    [center + egui::vec2(-8., y), center + egui::vec2(8., y)],
+                    [center + egui::vec2(-7., y), center + egui::vec2(7., y)],
                     stroke,
                 );
-                painter.circle_filled(center + egui::vec2(offset, y), 2.5, color);
+                painter.circle_filled(center + egui::vec2(offset, y), 2., color);
             }
         }
     }
     painter.text(
-        response.rect.left_center() + egui::vec2(44., 0.),
+        response.rect.left_center() + egui::vec2(38., 0.),
         egui::Align2::LEFT_CENTER,
         page.label(),
-        FontId::proportional(14.),
+        FontId::proportional(13.),
         color,
     );
+    if indicator {
+        painter.circle_filled(
+            response.rect.right_center() + egui::vec2(-12., 0.),
+            3.,
+            ACCENT,
+        );
+    }
     response
 }
 
@@ -2272,8 +3014,8 @@ fn card() -> Frame {
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1_f32, LINE))
-        .corner_radius(12)
-        .inner_margin(20)
+        .corner_radius(10)
+        .inner_margin(16)
 }
 
 fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
@@ -2282,23 +3024,19 @@ fn primary(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
         egui::Button::new(RichText::new(text).size(14.).strong().color(BG))
             .fill(ACCENT)
             .corner_radius(7)
-            .min_size(egui::vec2(ui.available_width(), 46.)),
+            .min_size(egui::vec2(ui.available_width(), 42.)),
     )
 }
 
-fn title(ui: &mut egui::Ui, text: &str, description: &str) {
-    ui.label(RichText::new(text).size(28.).strong());
-    ui.label(RichText::new(description).size(13.).color(MUTED));
-}
-
-fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     Frame::new()
         .fill(color.gamma_multiply(0.13))
         .corner_radius(5)
-        .inner_margin(Margin::symmetric(7, 4))
+        .inner_margin(Margin::symmetric(6, 3))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(10.).strong().color(color));
-        });
+        })
+        .response
 }
 
 fn dot(ui: &mut egui::Ui, color: Color32) {
@@ -2327,95 +3065,6 @@ fn cube(p: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
         color.gamma_multiply(0.82),
         Stroke::NONE,
     ));
-}
-
-/// Static vector art is drawn by the native renderer: no images to decode, no animation loop.
-fn landscape(ui: &mut egui::Ui) {
-    let compact = ui.available_width() < 760.;
-    let height = if compact { 150. } else { 174. };
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height),
-        egui::Sense::hover(),
-    );
-    let p = ui.painter().with_clip_rect(rect);
-    p.rect_filled(rect, CornerRadius::same(12), Color32::from_rgb(33, 49, 42));
-    if !compact {
-        let origin = rect.right_top() + egui::vec2(-150., 58.);
-        p.circle_filled(origin, 31., Color32::from_rgb(211, 170, 110));
-        p.circle_stroke(
-            origin,
-            44.,
-            Stroke::new(1_f32, Color32::from_rgb(88, 99, 68)),
-        );
-        for (y, x, w) in [(38., 330., 56.), (70., 100., 43.), (25., 50., 60.)] {
-            p.rect_filled(
-                egui::Rect::from_min_size(rect.right_top() + egui::vec2(-x, y), egui::vec2(w, 5.)),
-                0.,
-                Color32::from_rgb(88, 101, 80),
-            );
-        }
-        // Back-to-front rows of isometric grass and stone blocks.
-        for row in 0..9 {
-            for col in 0..13 {
-                let x = rect.right() - 330. + col as f32 * 26. - row as f32 * 23.;
-                let y = rect.top() + 106. + row as f32 * 14.;
-                let height = ((col * 7 + row * 11) % 5) as f32 * 7.;
-                let water = (4..8).contains(&col) && row < 5;
-                let color = if water {
-                    Color32::from_rgb(74, 125, 121)
-                } else if (col + row) % 3 == 0 {
-                    Color32::from_rgb(115, 139, 86)
-                } else {
-                    Color32::from_rgb(94, 123, 76)
-                };
-                cube(&p, egui::pos2(x, y - height), 24., color);
-                if !water && (col * 3 + row * 5) % 17 == 0 {
-                    let trunk = egui::pos2(x, y - height - 21.);
-                    cube(&p, trunk, 6., Color32::from_rgb(105, 85, 59));
-                    cube(
-                        &p,
-                        trunk - egui::vec2(0., 22.),
-                        19.,
-                        Color32::from_rgb(54, 90, 63),
-                    );
-                    cube(
-                        &p,
-                        trunk - egui::vec2(0., 39.),
-                        14.,
-                        Color32::from_rgb(65, 105, 68),
-                    );
-                }
-            }
-        }
-    }
-    // Quiet left side keeps the title readable over the landscape.
-    p.rect_filled(
-        egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + 300., rect.bottom())),
-        12.,
-        Color32::from_rgb(33, 49, 42),
-    );
-    let x = rect.left() + 27.;
-    p.text(
-        egui::pos2(x, rect.top() + 22.),
-        egui::Align2::LEFT_TOP,
-        "POWERED BY HORIZON",
-        FontId::proportional(10.),
-        GREEN,
-    );
-    p.text(
-        egui::pos2(x, rect.top() + 46.),
-        egui::Align2::LEFT_TOP,
-        "A familiar world.\nA new horizon.",
-        FontId::proportional(if compact { 26. } else { 30. }),
-        TEXT,
-    );
-    p.text(
-        egui::pos2(x, rect.bottom() - 26.),
-        egui::Align2::LEFT_TOP,
-        "Your Minecraft journey, in Rust.",
-        FontId::proportional(12.),
-        MUTED,
-    );
 }
 
 #[cfg(test)]
